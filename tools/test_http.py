@@ -1,0 +1,81 @@
+"""End-to-end check with the real upstream stages and no persistent listener."""
+
+import argparse
+import http.client
+import json
+import math
+import os
+import signal
+import struct
+import subprocess
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[1]
+p = argparse.ArgumentParser()
+p.add_argument("--exe", type=Path, default=root / "target/release/oxi-runner")
+p.add_argument("--experiment", type=Path, default=root.parent / "oxi-decoder")
+p.add_argument("--device", default="cuda")
+opts = p.parse_args()
+
+
+def get(url, code=200, shape=(19, 31)):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=180)
+    try:
+        conn.request("GET", url)
+        r = conn.getresponse()
+        body = r.read()
+        assert r.status == code, (url, r.status, body[:256])
+        if r.headers.get_content_type() == "application/json":
+            return json.loads(body)
+        assert r.headers.get_content_type() == "application/octet-stream"
+        h, w = int(r.headers["X-Height"]), int(r.headers["X-Width"])
+        assert (h, w) == shape and len(body) == h * w * 18
+        heights = struct.unpack_from(f"<{h * w}h", body)
+        climate = struct.unpack_from(f"<{h * w * 4}f", body, 2 * h * w)
+        assert all(map(math.isfinite, climate)) and any(climate)
+        print(url, len(body), min(heights), max(heights), climate[:4], flush=True)
+        return body
+    finally:
+        conn.close()
+
+
+proc = subprocess.Popen(
+    [
+        opts.exe,
+        "--weights",
+        opts.experiment / "handoff/reference/proposed.safetensors",
+        "--device",
+        opts.device,
+        "serve",
+        "--port",
+        "0",
+        "--launcher",
+        opts.experiment / "run",
+    ],
+    start_new_session=True,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+try:
+    for line in proc.stderr:
+        print(line, end="", flush=True)
+        if line.startswith("listening on "):
+            port = int(line.split()[2].split(":")[-1])
+            break
+    else:
+        raise RuntimeError("startup failed")
+    assert get("/health") == {"status": "ok"}
+    assert "error" in get("/terrain?i1=1", 400)
+    url = "/terrain?i1=-12&j1=4&i2=7&j2=35"
+    first = get(url)
+    assert first == get(url + "&scale=1")
+    assert first != get(url + "&scale=2")
+    get("/terrain?i1=0&j1=0&i2=1&j2=1&scale=1&seed=717171", shape=(1, 1))
+    changed = get(url)
+    assert changed != first and changed == get(url + "&seed=717171")
+    assert first == get(url + "&seed=12345")
+finally:
+    if proc.poll() is None:
+        os.killpg(proc.pid, signal.SIGTERM)
+    print(proc.stderr.read(), flush=True)
+    proc.wait()
