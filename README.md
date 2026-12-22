@@ -7,7 +7,9 @@
 только оригинальная Base (Latent) выполняется в PyTorch.
 
 Для ускоренной сборки на CMP 50HX см. [эксперимент с CubeK](#ускорение-на-turing).
-Обычный `cargo build` оставляет штатный выбор ядер Burn.
+Для серверной сборки используйте `--features cuda,http` или `--features http`
+на CPU. Флаг `tuned` оставьте для экспериментов: повторный автоподбор ядер
+при старте может изменить значения FP16 и сдвинуть русло реки на том же сиде.
 
 ## Запуск на этом хосте
 
@@ -19,7 +21,7 @@ RAYON_NUM_THREADS=4 target/cpu/release/oxi-runner \
   --weights "$ref/proposed.safetensors" decode --output /tmp/opencode/residual.safetensors \
   "$ref/mountains.safetensors" "$ref/coast.safetensors"
 
-cargo build --locked --release --features tuned,http
+cargo build --locked --release --features cuda,http
 export CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 0 --query-gpu=uuid --format=csv,noheader)"
 target/release/oxi-runner --device cuda --dtype fp16 --weights "$ref/proposed.safetensors" \
   bench --warmup 10 --runs 50 "$ref/mountains.safetensors" "$ref/coast.safetensors"
@@ -194,7 +196,7 @@ Burn Flex 1082,41 мс, PyTorch NCHW 179,89 мс, channels-last 156,12 мс.
 cargo test --locked --release --all-features
 python3 tools/test_http.py
 python3 tools/test_http.py --dtype fp16
-python3 tools/test_http.py --dtype fp16 --tectonic-bpp 2.727272727272727 --plains-bias 50
+python3 tools/test_http.py --dtype fp16 --tectonic-bpp 2.727272727272727 --plains-bias 50 --restart
 ../oxi-decoder/run 0 "$PWD/tools/test_pipeline.py"
 ../oxi-decoder/run 0 "$PWD/tools/benchmark.py" --batch 2 --dtype fp16 \
   --output "$PWD/scratch/repeat.json"
@@ -205,8 +207,13 @@ python3 tools/test_http.py --dtype fp16 --tectonic-bpp 2.727272727272727 --plain
 сида запросом 1×1. `tools/test_pipeline.py` сверяет оба шага Latent, декодер
 и реконструкцию с PyTorch при общих полях Coarse в двух режимах шума.
 Для него нужен `native_runner.py` из Oxidation в `PYTHONPATH`.
-`tools/benchmark.py`
-использует окружение экспорта, хранит временные тензоры в `scratch/`.
+На четырёх окнах 192×192 с общим Coarse в сборке `cuda,http` на CMP 50HX
+средняя абсолютная ошибка высоты по окнам составила 0,036–0,175 м,
+максимальная точечная — 3,16 м. Вырезки 19×31 в Rust совпали с теми же
+пикселями квадратов по всем каналам. `--restart` сравнивает ответ HTTP
+с ответом нового процесса при тех же настройках.
+
+`tools/benchmark.py` использует окружение экспорта, хранит временные тензоры в `scratch/`.
 Запускайте сравнения последовательно.
 
 ## Ускорение на Turing

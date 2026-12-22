@@ -8,6 +8,7 @@ import os
 import signal
 import struct
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
@@ -18,6 +19,7 @@ p.add_argument("--device", default="cuda")
 p.add_argument("--dtype", choices=["fp16", "fp32"], default="fp32")
 p.add_argument("--tectonic-bpp", type=float)
 p.add_argument("--plains-bias", type=int, default=0)
+p.add_argument("--restart", action="store_true", help="compare two cold processes")
 opts = p.parse_args()
 
 
@@ -42,8 +44,9 @@ def get(url, code=200, shape=(19, 31)):
         conn.close()
 
 
-proc = subprocess.Popen(
-    [
+@contextmanager
+def server():
+    cmd = [
         opts.exe,
         "--weights",
         opts.experiment / "handoff/reference/proposed.safetensors",
@@ -59,19 +62,25 @@ proc = subprocess.Popen(
         "--plains-bias",
         str(opts.plains_bias),
         *(["--tectonic-bpp", str(opts.tectonic_bpp)] if opts.tectonic_bpp else []),
-    ],
-    start_new_session=True,
-    stderr=subprocess.PIPE,
-    text=True,
-)
-try:
-    for line in proc.stderr:
-        print(line, end="", flush=True)
-        if line.startswith("listening on "):
-            port = int(line.split()[2].split(":")[-1])
-            break
-    else:
+    ]
+    proc = subprocess.Popen(
+        cmd, start_new_session=True, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        for line in proc.stderr:
+            print(line, end="", flush=True)
+            if line.startswith("listening on "):
+                yield int(line.split()[2].split(":")[-1])
+                return
         raise RuntimeError("startup failed")
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+        print(proc.stderr.read(), flush=True)
+        proc.wait()
+
+
+with server() as port:
     assert get("/health") == {"status": "ok"}
     assert "error" in get("/terrain?i1=1", 400)
     url = "/terrain?i1=-12&j1=4&i2=7&j2=35"
@@ -98,8 +107,7 @@ try:
     changed = get(url)
     assert changed != first and changed == get(url + "&seed=717171")
     assert first == get(url + "&seed=12345")
-finally:
-    if proc.poll() is None:
-        os.killpg(proc.pid, signal.SIGTERM)
-    print(proc.stderr.read(), flush=True)
-    proc.wait()
+
+if opts.restart:
+    with server() as port:
+        assert first == get(url), "different terrain after restart"

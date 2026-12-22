@@ -38,7 +38,10 @@ class Base:
             fast._patch_model_modules(net, use_channels_last=gpu)
             if gpu:
                 _, batch, decoder = fast._default_cuda_batches(torch.device(device))
-                torch.backends.cudnn.benchmark = True
+                # Re-benchmarking on each launch can choose a different FP16
+                # reduction order and move watershed paths in the same world.
+                torch.backends.cudnn.benchmark = False
+                torch.backends.cudnn.deterministic = True
                 if os.environ.get("VS_TERRAIN_DIFFUSION_NO_CUDAGRAPH") != "1":
                     self.net = fast._CUDAGraphModel(net, batch, name="base_model")
         self.batch = batch
