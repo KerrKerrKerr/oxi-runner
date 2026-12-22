@@ -5,6 +5,9 @@
 весов и входных тензоров. В режиме `serve` Rust принимает HTTP и выполняет
 декодер, а остальные стадии пока вычисляет постоянный процесс Python.
 
+Для ускоренной сборки на CMP 50HX см. [эксперимент с CubeK](#ускорение-на-turing).
+Обычный `cargo build` оставляет штатный выбор ядер Burn.
+
 ## Запуск на этом хосте
 
 ```bash
@@ -133,3 +136,125 @@ python3 tools/test_http.py
 заголовки, формат, масштаб и смену сида запросом 1×1. `tools/benchmark.py`
 использует окружение экспорта, хранит временные тензоры в `scratch/`.
 Запускайте сравнения последовательно.
+
+## Ускорение на Turing
+
+На CMP 50HX свёртки занимали 40,70 из 42,57 мс работы GPU (CubeCL
+профилирование FP16, batch 1). Для основных слоёв подборщик отклонял
+матричные ядра: 94 208 или 319 488 байт разделяемой памяти при лимите
+65 536 байт. Асинхронные варианты требуют отсутствующих на sm_75 инструкций.
+В итоге 26 из 30 свёрток выполнялись через `DirectConv2dKernel`.
+
+[Патч CubeK](experiments/plane.patch) меняет размеры блоков в реальном
+пути `cubek-matmul 0.3.1 → infer_blueprint_plane`. Локальный подборщик
+`cubek-convolution::convolution_matmul_selection` на этом пути не вызывается.
+`OXI_TILES` задаёт `stage_size_m,partition_shape_n,partition_shape_k[,rows_per_plane]`
+в единицах плиток, N ограничен числом выходных каналов. Автоподбор Burn
+по-прежнему выбирает реализацию ядра. При `4,8,2` стали доступны MMA/CMMA.
+`burn/fusion` объединяет поэлементные операции. `bench --graph` записывает
+граф один раз и повторяет его на фиксированных буферах. При отказе аппаратного
+захвата замер завершается ошибкой. В `decode` и `serve` графов нет.
+
+### FP16, чекпойнт 100319
+
+Декодер целиком, мс за батч. GPU 0, те же входы, 10 прогревов, 50 повторов.
+В каждой паре ниже оба движка используют CUDA Graphs; `first_ms` — первый
+повтор уже записанного графа, время подготовки исключено. PyTorch — лучший
+из двух вариантов раскладки. Процессы закреплены за CPU 4–7.
+
+| Batch | Burn 4,8,2 + fusion | p95 Burn | PyTorch | Доп. время Burn |
+|---:|---:|---:|---:|---:|
+| 1 | 2,382 | 2,419 | 1,984 | 20,1% |
+| 2 | 4,425 | 4,454 | 3,880 | 14,0% |
+| 4 | 8,058 | 8,113 | 7,230 | 11,5% |
+
+Это **496 против 553 окон/с** при batch 4. В [results/](results/) `fusion482-`
+обозначает `4,8,2`, `fusion-` — `2,8,1`, `plane-` — `2,8,1` без fusion.
+`graph` — повтор графа, `eager` и `plane-fp16-` — обычный проход.
+Например, при batch 1 граф с `2,8,1` занял 3,663 мс без fusion и 2,580 мс
+с fusion. Штатный подбор даже с графом оставался около 43 мс.
+На второй CMP 50HX (GPU 2) за пять запусков с повторным автоподбором
+медианы `4,8,2` попали в диапазон 2,43–2,45 мс для batch 1 и 8,24–8,73 мс
+для batch 4 ([повторы](results/fusion482-restarts.json)).
+
+С `4,8,2` **без графа** получились 5,12 / 5,39 / 9,27 мс у Burn и
+3,82 / 4,49 / 7,31 мс у PyTorch (batch 1 / 2 / 4). Для FP32 эффект не
+переносится: с графом на batch 1 вышло 89,77 против 4,03 мс. Это ограничение
+данного пути FP32 на Turing. Код Flex CPU остался прежним.
+
+Проверка [на всей LAND validation](results/fusion-heights.json): 14 участков
+по девять окон с двух отложенных сидов, включая воду, берег и высокогорье.
+`decode` в FP16 (batch 18, GPU 1), затем одинаковые перекрытие и реконструкция
+через `records.heights`. Относительно **тех же весов** PyTorch CPU FP32
+среднее абсолютное отклонение составило 0,01575 м, максимум 0,4971 м.
+Результаты для `2,8,1` и `4,8,2` совпали, в том числе
+[при повторе графа](results/fusion482-graph-heights.json) (`heights.py --graph`).
+Это погрешность переноса;
+ошибку самой дистилляции относительно учителя здесь не измеряли.
+
+### Повторение
+
+Скрипт копирует исходники зависимостей из реестра в `scratch/build-*`.
+Исходный `Cargo.lock` и глобальный кэш Cargo остаются без изменений.
+Нужны `patch`, Linux x86-64, Rust и CUDA. Для подбора используйте
+`python3 experiments/sweep.py --fusion` на одном видимом GPU.
+
+```bash
+cd /mnt/hdd2/oxi-runner
+python3 experiments/build.py fusion
+export OXI_TILES=4,8,2 CUBECL_AUTOTUNE_SHORT_CIRCUIT=0 CUBECL_AUTOTUNE_CACHE=0
+ref=../oxi-decoder/handoff/reference
+CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 0 --query-gpu=uuid --format=csv,noheader)" \
+  scratch/fusion --device cuda --dtype fp16 --weights "$ref/proposed.safetensors" \
+  bench --graph "$ref/mountains.safetensors"
+taskset -c 4-7 ../oxi-decoder/run 0 "$PWD/tools/benchmark.py" --graph \
+  --exe "$PWD/scratch/fusion" --batch 4 --dtype fp16 --output "$PWD/scratch/check.json"
+../oxi-decoder/run 1 "$PWD/experiments/heights.py" \
+  "$PWD/scratch/fusion" "$PWD/scratch/heights.json"
+```
+
+Для сравнения без fusion замените `fusion` на `plane` в команде сборки
+и имени бинарника. Применяйте патч только для экспериментов с этим декодером:
+он меняет выбор размеров для всех вызовов данного подборщика в процессе.
+На других GPU, CPU и моделях Coarse/Latent результаты требуют отдельной проверки.
+
+### Контроль с cuDNN
+
+[Отдельная реализация](experiments/oxi_cudnn.rs) вызывает cuDNN 9 через
+Rust FFI на потоке CUDA, которым пользуется CubeCL.
+Работает только в экспериментальной сборке, с одним устройством и одним
+потоком хоста. `OXI_CUDNN=1` заменяет свёртки (3×3 со смещением, шаг 1,
+padding 1) на `IMPLICIT_PRECOMP_GEMM` и `cudnnAddTensor`. Формат NHWC,
+аккумуляция FP32. Фиксированный алгоритм и legacy API отличаются от выбора
+PyTorch с cuDNN 9.1. Для сборки нужен `libcudnn.so` из пакета разработки.
+
+В `cudnn91-fusion-graph-*` оба процесса загружали **одинаковую cuDNN 9.1**.
+Оба использовали графы; у Burn включён fusion. Патч размеров блоков
+здесь не используется. Медианы за весь батч, мс:
+
+| Точность | Batch | Burn + cuDNN 9.1 | PyTorch | Время Burn относительно PyTorch |
+|---|---:|---:|---:|---:|
+| FP16 | 1 | 1,797 | 2,037 | −11,8% |
+| FP16 | 2 | 3,226 | 3,832 | −15,8% |
+| FP16 | 4 | 6,017 | 7,190 | −16,3% |
+| FP32 | 1 | 6,298 | 4,041 | +55,9% |
+
+FP16 batch 4: 665 против 556 окон/с. На [126 окнах LAND](results/cudnn91-fusion-graph-heights.json)
+среднее абсолютное отклонение от CPU FP32 — 0,01945 м, максимум 0,65381 м.
+С системной cuDNN 9.22 (`cudnn-fusion-graph-*`) у Rust вышло
+2,136 / 3,510 / 6,304 мс в FP16 и 6,221 мс в FP32. Без графов и fusion
+(`cudnn-eager-*`, сборка `cudnn`) — 9,90 мс в FP16 при batch 1.
+Прямой FFI требует поддержки отдельной ветки NVIDIA, доступа к потоку
+CubeCL и удержания буферов при захвате графа. Сборка `fusion` от cuDNN
+не зависит.
+
+```bash
+python3 experiments/build.py cudnn-fusion
+# На этом хосте копия cuDNN 9.1 есть в окружении учителя.
+# Для системной cuDNN 9.22 уберите LD_LIBRARY_PATH из команды.
+nv="$PWD/../oxi-decoder/.venv/lib/python3.12/site-packages/nvidia"
+LD_LIBRARY_PATH="$nv/cudnn/lib:$nv/cublas/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  OXI_CUDNN=1 taskset -c 4-7 ../oxi-decoder/run 0 "$PWD/tools/benchmark.py" \
+  --exe "$PWD/scratch/cudnn-fusion" --graph --batch 1 --dtype fp16 \
+  --output "$PWD/scratch/cudnn-check.json"
+```

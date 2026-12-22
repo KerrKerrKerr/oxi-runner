@@ -1,0 +1,12 @@
+--- cubek-matmul/src/multi_level/routines/selector/plane.rs
++++ cubek-matmul/src/multi_level/routines/selector/plane.rs
+@@ -175,1 +175,9 @@
++    let mut rows_per_plane = rows_per_plane;
++    if let Ok(opts) = std::env::var("OXI_TILES") {
++        let dims = opts.split(',').map(|x| x.parse::<usize>().unwrap()).collect::<Vec<_>>();
++        stage_size_m = dims[0];
++        partition_shape_n = dims[1].min((problem.n / tile_size.n() as usize).max(1));
++        partition_shape_k = dims[2] as u32;
++        rows_per_plane = dims.get(3).copied().unwrap_or(1);
++    }
+     let tiles_per_partition = PartitionSize::new(

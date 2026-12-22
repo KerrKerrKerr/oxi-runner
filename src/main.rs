@@ -46,6 +46,9 @@ enum Mode {
     },
     /// Time complete synchronized forward passes with device-resident data.
     Bench {
+        /// Replay a captured CUDA graph on the same fixed device buffers.
+        #[arg(long)]
+        graph: bool,
         #[arg(long, default_value_t = 10)]
         warmup: usize,
         #[arg(long, default_value_t = 50)]
@@ -75,19 +78,24 @@ fn main() -> Result<()> {
         Precision::Fp32 => FloatDType::F32,
         Precision::Fp16 => FloatDType::F16,
     };
-    let model = Decoder::load(&args.weights, device, dtype)?;
+    let model = Decoder::load(&args.weights, device.clone(), dtype)?;
     model.sync()?;
     let init_ms = elapsed(started);
-    let (paths, output, warmup, runs) = match args.command {
-        Mode::Decode { inputs, output } => (inputs, Some(output), 0, 0),
+    let (paths, output, warmup, runs, graph) = match args.command {
+        Mode::Decode { inputs, output } => (inputs, Some(output), 0, 0, false),
         Mode::Bench {
             inputs,
             output,
             warmup,
             runs,
+            graph,
         } => {
             ensure!(runs > 0, "use at least one measured pass");
-            (inputs, output, warmup, runs)
+            ensure!(
+                !graph || !matches!(args.device, Backend::Cpu),
+                "graph requires CUDA"
+            );
+            (inputs, output, warmup, runs, graph)
         }
         #[cfg(feature = "http")]
         Mode::Serve(opts) => return http::serve(opts, model, args.device),
@@ -107,9 +115,21 @@ fn main() -> Result<()> {
     }
     let inputs = model.upload(z, noise)?;
     model.sync()?;
-    let pass = || -> Result<_> {
+    let mut captured =
+        graph.then(|| burn::tensor::capture(&device, || model.forward(inputs.clone())));
+    if let Some(g) = &captured {
+        ensure!(g.is_hardware(), "CUDA graph capture failed");
+        g.output().as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    let mut pass = || -> Result<_> {
         let start = Instant::now();
-        let y = model.forward(inputs.clone())?;
+        let y = if let Some(g) = &mut captured {
+            // SAFETY: single thread and stream, fixed inputs, weights and graph
+            // output alive through every sync. No reads until the final sync.
+            unsafe { g.replay() }.as_ref().unwrap().clone()
+        } else {
+            model.forward(inputs.clone())?
+        };
         model.sync()?;
         Ok((y, elapsed(start)))
     };
@@ -148,7 +168,7 @@ fn main() -> Result<()> {
         let p95 = sorted[(95 * runs).div_ceil(100) - 1];
         println!(
             "{}",
-            json!({"backend":"burn","device":format!("{:?}",args.device),
+            json!({"backend":"burn","device":format!("{:?}",args.device),"graph":graph,
             "dtype":format!("{:?}",args.dtype).to_lowercase(),"batch":batch,"warmup":warmup,
             "init_ms":init_ms,"first_ms":first_ms,"times_ms":times,"p50_ms":p50,"p95_ms":p95,
             "windows_per_s":1000.*batch as f64/p50,"errors":errors})

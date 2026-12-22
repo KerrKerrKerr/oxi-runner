@@ -1,0 +1,41 @@
+--- cubecl-cuda/src/lib.rs
++++ cubecl-cuda/src/lib.rs
+@@ -12,1 +12,2 @@
+ pub use runtime::*;
++pub use compute::CudaServer;
+--- cubecl-cuda/src/compute/server.rs
++++ cubecl-cuda/src/compute/server.rs
+@@ -1366,2 +1366,6 @@
+         let mut command = self.command(stream_id, [&binding].into_iter())?;
+-        Ok(command.managed_resource(binding)?)
++        // Pin external cuDNN buffers for graph replay just like command.resource().
++        command.stream().capturing.touch(binding.stream, binding.memory.descriptor().location());
++        let mut guard = command.managed_resource(binding)?;
++        guard.resource_mut().command_stream = command.stream().sys as usize;
++        Ok(guard)
+--- cubecl-cuda/src/compute/storage/gpu.rs
++++ cubecl-cuda/src/compute/storage/gpu.rs
+@@ -36,2 +36,3 @@
+ pub struct GpuResource {
++    pub command_stream: usize,
+     /// The GPU memory pointer.
+@@ -47,3 +48,3 @@
+     pub fn new(ptr: u64, binding: *mut std::ffi::c_void, size: u64) -> Self {
+-        Self { ptr, binding, size }
++        Self { ptr, binding, size, command_stream: 0 }
+     }
+--- burn-cubecl/src/kernel/conv/base.rs
++++ burn-cubecl/src/kernel/conv/base.rs
+@@ -1,2 +1,4 @@
+ use burn_backend::ops::ConvOptions;
++#[path = "oxi_cudnn.rs"]
++mod oxi_cudnn;
+ use burn_std::Shape;
+@@ -62,1 +64,7 @@
++    if std::env::var_os("OXI_CUDNN").is_some() {
++        assert!(N == 2 && options.groups == 1 && options.stride == [1; N]
++            && options.dilation == [1; N] && options.padding == [(1, 1); N]);
++        let out = oxi_cudnn::run(input, weight, bias.unwrap());
++        return Ok(permute_nhwc_to_nchw(out));
++    }
+     let out = conv_forward_nhwc(input, weight, bias, options, strategy)?;

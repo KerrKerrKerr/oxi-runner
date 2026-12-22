@@ -45,9 +45,21 @@ def pytorch(args, paths):
         ]
         sync()
         timings = []
+        if args.graph:
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream):
+                for _ in range(3):
+                    model(z, noise)
+            sync()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                y = model(z, noise)
         for i in range(1 + args.warmup + args.runs):
             start = time.perf_counter()
-            y = model(z, noise)
+            if args.graph:
+                graph.replay()
+            else:
+                y = model(z, noise)
             sync()
             ms = (time.perf_counter() - start) * 1000
             if i == 0:
@@ -63,6 +75,7 @@ def pytorch(args, paths):
             json.dumps(
                 {
                     "backend": "torch-" + args.layout,
+                    "graph": args.graph,
                     "torch": str(torch.__version__),
                     "cudnn": torch.backends.cudnn.version(),
                     "device": args.device,
@@ -92,6 +105,8 @@ def compare(a, paths):
     weights = a.reference / "proposed.safetensors"
     sha = hashlib.sha256(weights.read_bytes()).hexdigest()
     common = ["--warmup", str(a.warmup), "--runs", str(a.runs)]
+    if a.graph:
+        common.append("--graph")
     device = ["--device", a.device, "--dtype", a.dtype]
     env = dict(os.environ, RAYON_NUM_THREADS="4")
     runs = {
@@ -175,9 +190,12 @@ if __name__ == "__main__":
     p.add_argument("--runs", type=int, default=50)
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--torch", action="store_true")
+    p.add_argument("--graph", action="store_true")
     p.add_argument("--layout", choices=("nhwc", "nchw"), default="nhwc")
     p.add_argument("--output", type=Path, required=True)
     a = p.parse_args()
+    if a.graph and a.device != "cuda":
+        p.error("--graph requires CUDA")
     paths = [
         a.reference / ("coast.safetensors" if i % 2 else "mountains.safetensors")
         for i in range(a.batch)
