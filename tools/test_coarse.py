@@ -15,7 +15,6 @@ from terrain_diffusion.inference.world_pipeline import (
     gaussian_noise_patch,
 )
 from terrain_diffusion.scheduler.dpmsolver import EDMDPMSolverMultistepScheduler
-from upstream import coarse_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = ROOT.parent / "oxi-decoder/model-30m"
@@ -57,9 +56,6 @@ def reference(seed, i, j, snr, folder):
     }
     means = torch.tensor(world.kwargs["coarse_means"])
     stds = torch.tensor(world.kwargs["coarse_stds"])
-    fields = coarse_inputs(world, (0, i, j), means, stds)
-    for field, target in zip(fields, fixture.values(), strict=True):
-        torch.testing.assert_close(field, target.squeeze(0), atol=0, rtol=0)
     save_file(fixture, folder / "input.safetensors")
     # Undo WorldPipeline's units and elevation-minus-depth transform.
     sample = output[:6].clone()

@@ -1,18 +1,15 @@
-//! Serial requests preserve WorldPipeline's mutable seed and tile cache.
-use super::Backend;
+//! Serial requests preserve the world's mutable seed and tile cache.
+use super::{
+    Backend,
+    peer::{self, Peer},
+};
 use anyhow::{Context, Result, bail, ensure};
 use oxi_runner::{
-    Stage,
-    coarse::{CONDITION_LEN, Coarse, NOISE_LEN},
-    decoder::{Decoder, PIXELS, Z_LEN},
-    file,
+    coarse::Coarse,
+    decoder::Decoder,
+    pipeline::{Rect, World},
 };
-use serde::Serialize;
-use std::{
-    io::{Cursor, Read, Write},
-    path::PathBuf,
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-};
+use std::{io::Cursor, path::PathBuf, process::Command};
 use tiny_http::{Header, Method, Response, Server};
 
 #[derive(clap::Args)]
@@ -30,6 +27,11 @@ pub struct Options {
     worker_device: Option<String>,
     #[arg(long, default_value_t = 12345)]
     seed: u64,
+    /// Use Oxidation tectonic elevation at this many blocks per native pixel.
+    #[arg(long)]
+    tectonic_bpp: Option<f64>,
+    #[arg(long, default_value_t = 0)]
+    plains_bias: u8,
 }
 
 impl Options {
@@ -41,11 +43,11 @@ impl Options {
         Ok(launcher
             .parent()
             .context("missing launcher directory")?
-            .join("model-30m/coarse_model/diffusion_pytorch_model.safetensors"))
+            .join(peer::COARSE))
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 struct Query {
     i1: i32,
     j1: i32,
@@ -84,12 +86,7 @@ impl Query {
                 .and_then(|s| s.parse::<i128>().ok())
                 .map(|n| n as u64),
         };
-        ensure!(q.i2 > q.i1 && q.j2 > q.j1, "Expected i2>i1 and j2>j1");
-        let (h, w) = q.shape();
-        ensure!(
-            h <= 4096 && w <= 4096 && h * w <= 4_194_304,
-            "request exceeds tile limit"
-        );
+        Rect::checked(q.i1, q.j1, q.i2, q.j2)?;
         Ok(q)
     }
 
@@ -101,123 +98,77 @@ impl Query {
     }
 }
 
-/// A future native pipeline can replace the adapter without changing routing.
 trait Terrain {
     fn generate(&mut self, query: &Query) -> Result<Vec<u8>>;
 }
 
-struct Hybrid {
-    child: Child,
-    input: ChildStdin,
-    output: ChildStdout,
+fn start(
+    opts: &Options,
     decoder: Decoder,
     coarse: Coarse,
+    backend: Backend,
+) -> Result<World<Peer>> {
+    ensure!(
+        opts.tectonic_bpp.is_none_or(|v| v.is_finite() && v > 0.),
+        "invalid tectonic scale"
+    );
+    let worker = match opts.worker_device.as_deref() {
+        Some(id) => id.to_string(),
+        None => match backend {
+            Backend::Cpu => "cpu".to_owned(),
+            #[cfg(feature = "cuda")]
+            Backend::Cuda => {
+                let gpu = std::env::var("CUDA_VISIBLE_DEVICES").unwrap_or_default();
+                ensure!(
+                    gpu.starts_with("GPU-") && !gpu.contains(','),
+                    "isolate one GPU by UUID or set --worker-device"
+                );
+                gpu
+            }
+        },
+    };
+    // The experiment's launcher takes a numeric GPU index; a UUID is
+    // forwarded inside the script to keep the same physical CUDA device.
+    let mut cmd = Command::new(&opts.launcher);
+    cmd.arg(if worker.starts_with("GPU-") {
+        "cpu"
+    } else {
+        &worker
+    })
+    .args(["-c", peer::SCRIPT, &worker]);
+    Peer::spawn(
+        &mut cmd,
+        decoder,
+        coarse,
+        opts.seed,
+        opts.tectonic_bpp,
+        opts.plains_bias,
+        512,
+    )
 }
 
-impl Drop for Hybrid {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Hybrid {
-    fn start(opts: &Options, decoder: Decoder, coarse: Coarse, backend: Backend) -> Result<Self> {
-        let worker = match opts.worker_device.as_deref() {
-            Some(id) => id.to_string(),
-            None => match backend {
-                Backend::Cpu => "cpu".to_owned(),
-                #[cfg(feature = "cuda")]
-                Backend::Cuda => {
-                    let gpu = std::env::var("CUDA_VISIBLE_DEVICES").unwrap_or_default();
-                    ensure!(
-                        gpu.starts_with("GPU-") && !gpu.contains(','),
-                        "isolate one GPU by UUID or set --worker-device"
-                    );
-                    gpu
-                }
-            },
-        };
-        // The experiment's launcher takes a numeric GPU index; a UUID is
-        // forwarded inside the script to keep the same physical CUDA device.
-        let mut child = Command::new(&opts.launcher)
-            .arg(if worker.starts_with("GPU-") {
-                "cpu"
-            } else {
-                &worker
-            })
-            .args([
-                "-c",
-                include_str!("../tools/upstream.py"),
-                &worker,
-                &opts.seed.to_string(),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .context("start terrain worker")?;
-        let input = child.stdin.take().unwrap();
-        let output = child.stdout.take().unwrap();
-        let mut model = Self {
-            child,
-            input,
-            output,
-            decoder,
-            coarse,
-        };
-        let mut ready = [0; 4];
-        model
-            .output
-            .read_exact(&mut ready)
-            .context("terrain worker startup")?;
-        ensure!(&ready == b"OXI2", "bad worker handshake");
-        Ok(model)
-    }
-
-    fn values(&mut self, n: usize) -> Result<Vec<f32>> {
-        let mut buf = vec![0; n * 4];
-        self.output.read_exact(&mut buf)?;
-        file::decode(&buf)
-    }
-}
-
-impl Terrain for Hybrid {
+impl Terrain for World<Peer> {
     fn generate(&mut self, q: &Query) -> Result<Vec<u8>> {
-        serde_json::to_writer(&mut self.input, q)?;
-        self.input.write_all(b"\n")?;
-        let (h, w) = q.shape();
-        loop {
-            let mut tag = [0; 1];
-            self.output.read_exact(&mut tag)?;
-            match tag[0] {
-                b'C' => {
-                    let noise = self.values(NOISE_LEN)?;
-                    let condition = self.values(CONDITION_LEN)?;
-                    let labels = self.values(5)?.try_into().unwrap();
-                    let out = self
-                        .coarse
-                        .forward(self.coarse.upload(noise, condition, labels)?)?;
-                    let sample = out.try_into_vec_as::<f32>()?;
-                    ensure!(
-                        sample.len() == NOISE_LEN && sample.iter().all(|v| v.is_finite()),
-                        "bad Coarse output"
-                    );
-                    self.input.write_all(&file::encode(&sample))?;
-                }
-                b'D' => {
-                    let z = self.values(Z_LEN)?;
-                    let noise = self.values(PIXELS)?;
-                    let out = self.decoder.forward(self.decoder.upload(z, noise)?)?;
-                    self.input.write_all(&file::encode(&Decoder::read(out)?))?;
-                }
-                b'T' => {
-                    let mut data = vec![0; h * w * 18];
-                    self.output.read_exact(&mut data)?;
-                    return Ok(data);
-                }
-                _ => bail!("unknown worker tag {:?}", tag),
+        let r = Rect::checked(q.i1, q.j1, q.i2, q.j2)?;
+        if let Some(seed) = q.seed {
+            self.change_seed(seed);
+        }
+        let (elev, climate) = self.terrain(r, q.scale)?;
+        ensure!(
+            elev.data.iter().chain(&climate.data).all(|x| x.is_finite()),
+            "invalid terrain"
+        );
+        let pixels = r.h * r.w;
+        let mut payload = Vec::with_capacity(pixels * 18);
+        for value in elev.data {
+            payload.extend((value.floor() as i16).to_le_bytes());
+        }
+        for p in 0..pixels {
+            for c in 0..4 {
+                payload.extend(climate.data[c * pixels + p].to_le_bytes());
             }
         }
+        Ok(payload)
     }
 }
 
@@ -255,14 +206,14 @@ fn route(model: &mut impl Terrain, url: &str) -> Result<Reply> {
 }
 
 pub fn serve(opts: Options, decoder: Decoder, coarse: Coarse, backend: Backend) -> Result<()> {
-    let mut model = Hybrid::start(&opts, decoder, coarse, backend)?;
+    let mut model = start(&opts, decoder, coarse, backend)?;
     let server = Server::http(("0.0.0.0", opts.port)).map_err(|e| anyhow::anyhow!("{e}"))?;
     eprintln!(
-        "listening on {} (Rust Coarse and decoder + upstream Latent)",
+        "listening on {} (Rust terrain + PyTorch Base)",
         server.server_addr()
     );
     for request in server.incoming_requests() {
-        if model.child.try_wait()?.is_some() {
+        if model.base.exited()? {
             bail!("terrain worker exited");
         }
         let response = if request.method() != &Method::Get {

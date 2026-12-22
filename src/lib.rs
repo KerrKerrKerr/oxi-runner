@@ -2,6 +2,8 @@
 pub mod coarse;
 pub mod decoder;
 pub mod file;
+#[cfg(feature = "http")]
+pub mod pipeline;
 
 use anyhow::Result;
 

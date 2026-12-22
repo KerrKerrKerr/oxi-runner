@@ -8,6 +8,8 @@ use std::{path::PathBuf, time::Instant};
 
 #[cfg(feature = "http")]
 mod http;
+#[cfg(feature = "http")]
+mod peer;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Backend {
@@ -23,7 +25,7 @@ enum Precision {
 }
 
 #[derive(Parser)]
-#[command(version, about = "Terrain Diffusion • Coarse and Proposed decoder")]
+#[command(version, about = "Terrain Diffusion 30 m • Oxidation")]
 struct Args {
     #[arg(long)]
     weights: PathBuf,
@@ -70,10 +72,27 @@ enum Mode {
     /// Terrain Diffusion compatible HTTP with a persistent Latent worker.
     #[cfg(feature = "http")]
     Serve(http::Options),
+    /// Oxidation-owned worker with a private Base and watershed process.
+    #[cfg(feature = "http")]
+    Managed {
+        #[arg(long)]
+        seed: u64,
+        #[arg(last = true, required = true)]
+        planner: Vec<std::ffi::OsString>,
+    },
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    #[cfg(feature = "http")]
+    if matches!(args.command, Mode::Managed { .. } | Mode::Serve(_))
+        && std::env::var_os("RAYON_NUM_THREADS").is_none()
+    {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads((cores / 2).clamp(1, 8))
+            .build_global()?;
+    }
     let started = Instant::now();
     let device = match args.device {
         Backend::Cpu => {
@@ -151,6 +170,13 @@ fn main() -> Result<()> {
             let coarse = Coarse::load(&opts.coarse_path()?, device, dtype)?;
             model.sync()?;
             return http::serve(opts, model, coarse, args.device);
+        }
+        #[cfg(feature = "http")]
+        Mode::Managed { seed, planner } => {
+            let decoder = Decoder::load(&args.weights, device.clone(), dtype)?;
+            let coarse = Coarse::load(std::path::Path::new(peer::COARSE), device, dtype)?;
+            decoder.sync()?;
+            return peer::managed(seed, planner, decoder, coarse, &args.weights, args.device);
         }
     };
 

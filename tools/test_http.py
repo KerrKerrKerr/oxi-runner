@@ -1,4 +1,4 @@
-"""End-to-end check with the real upstream stages and no persistent listener."""
+"""End-to-end check with trained weights and no persistent listener."""
 
 import argparse
 import http.client
@@ -16,6 +16,8 @@ p.add_argument("--exe", type=Path, default=root / "target/release/oxi-runner")
 p.add_argument("--experiment", type=Path, default=root.parent / "oxi-decoder")
 p.add_argument("--device", default="cuda")
 p.add_argument("--dtype", choices=["fp16", "fp32"], default="fp32")
+p.add_argument("--tectonic-bpp", type=float)
+p.add_argument("--plains-bias", type=int, default=0)
 opts = p.parse_args()
 
 
@@ -54,6 +56,9 @@ proc = subprocess.Popen(
         "0",
         "--launcher",
         opts.experiment / "run",
+        "--plains-bias",
+        str(opts.plains_bias),
+        *(["--tectonic-bpp", str(opts.tectonic_bpp)] if opts.tectonic_bpp else []),
     ],
     start_new_session=True,
     stderr=subprocess.PIPE,
@@ -72,7 +77,23 @@ try:
     url = "/terrain?i1=-12&j1=4&i2=7&j2=35"
     first = get(url)
     assert first == get(url + "&scale=1")
-    assert first != get(url + "&scale=2")
+    scaled = get(url + "&scale=2")
+    assert first != scaled
+    # Query the same pixels as a crop of a larger square that also crosses
+    # zero. Check all bytes, including climate, for both native and scaled grids.
+    for scale, small in [(1, first), (2, scaled)]:
+        large = get(
+            f"/terrain?i1=-64&j1=-64&i2=64&j2=64&scale={scale}", shape=(128, 128)
+        )
+        for offset, step in [(0, 2), (2, 16)]:
+            for row in range(19):
+                a = offset * 19 * 31 + row * 31 * step
+                b = offset * 128 * 128 + ((row + 52) * 128 + 68) * step
+                assert small[a : a + 31 * step] == large[b : b + 31 * step], (
+                    scale,
+                    offset,
+                    row,
+                )
     get("/terrain?i1=0&j1=0&i2=1&j2=1&scale=1&seed=717171", shape=(1, 1))
     changed = get(url)
     assert changed != first and changed == get(url + "&seed=717171")

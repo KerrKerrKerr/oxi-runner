@@ -62,15 +62,22 @@ fn fill_gaussian(mut state: u64, out: &mut [f32]) {
 /// Crop a square from the infinite field with `side`-pixel noise tiles.
 pub fn gaussian(seed: u64, i: i32, j: i32, side: usize, channels: usize) -> Vec<f32> {
     let mut out = vec![0.; channels * side * side];
+    gaussian_into(seed, i, j, side, &mut out);
+    out
+}
+
+pub(super) fn gaussian_into(seed: u64, i: i32, j: i32, side: usize, out: &mut [f32]) {
     if out.is_empty() {
-        return out;
+        return;
     }
+    let channels = out.len() / (side * side);
+    debug_assert_eq!(out.len(), channels * side * side);
     let edge = side as i64;
     let (i, j) = (i64::from(i), i64::from(j));
     let (ty, tx) = (i.div_euclid(edge), j.div_euclid(edge));
     if (i, j) == (ty * edge, tx * edge) {
-        fill_gaussian(tile_seed(seed, ty, tx), &mut out);
-        return out;
+        fill_gaussian(tile_seed(seed, ty, tx), out);
+        return;
     }
 
     let mut tile = vec![0.; out.len()];
@@ -94,7 +101,6 @@ pub fn gaussian(seed: u64, i: i32, j: i32, side: usize, channels: usize) -> Vec<
             }
         }
     }
-    out
 }
 
 fn perlin(seed: i32, frequency: f32) -> FastNoiseLite {
@@ -242,7 +248,8 @@ impl Conditioning {
             let row = i + (p / SIDE) as i32;
             let col = j + (p % SIDE) as i32;
             let raw = std::array::from_fn(|c| match (c, self.tectonic_bpp) {
-                (0, Some(bpp)) => super::plates::elevation(seed, row, col, bpp),
+                // install() builds its coordinate array as [column, row].
+                (0, Some(bpp)) => super::plates::elevation(seed, col, row, bpp),
                 _ => self
                     .stats
                     .transform(c, maps[c].sample(col as f32, row as f32)),

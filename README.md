@@ -1,10 +1,10 @@
 # oxi-runner
 
-Отдельный эксперимент с Terrain Diffusion 30 м. Исходная Coarse и декодер
-`LowResDecoder("proposed")` работают на Rust с Burn 0.22.1. Для `coarse`,
-`decode` и `bench` достаточно бинарника, весов и входных тензоров. В режиме
-`serve` Rust принимает HTTP и выполняет обе модели. Base (Latent) и обработка
-карт пока требуют постоянного процесса Python.
+Раннер Terrain Diffusion 30 м для `diffusion-v2` в Oxidation. Исходная Coarse
+и декодер `LowResDecoder("proposed")` работают на Rust с Burn 0.22.1. Для
+`coarse`, `decode` и `bench` достаточно бинарника, весов и входных тензоров.
+Режимы `serve` и `managed` используют один конвейер Rust. Из нейросетей
+только оригинальная Base (Latent) выполняется в PyTorch.
 
 Для ускоренной сборки на CMP 50HX см. [эксперимент с CubeK](#ускорение-на-turing).
 Обычный `cargo build` оставляет штатный выбор ядер Burn.
@@ -67,7 +67,7 @@ target/release/oxi-runner --device cuda --dtype fp16 --weights "$weights" \
   coarse scratch/coarse-12345/input.safetensors --output scratch/sample.safetensors --runs 5
 ```
 
-`tools/test_coarse.py` сверяет входы HTTP-адаптера с эталоном FP32 и
+`tools/test_coarse.py` получает входы из эталонной модели FP32 и
 сравнивает все шесть каналов после 20 шагов с исходной `WorldPipeline`
 на CPU. Два окна с разными сидами, координатами и настройками `cond_snr`.
 В таблице — худшие ошибки из двух окон в нормализованных единицах и
@@ -95,8 +95,8 @@ target/release/oxi-runner --device cuda --dtype fp16 --weights "$ref/proposed.sa
 ```
 
 Сервер слушает `0.0.0.0`, без авторизации, для доверенной сети.
-Адаптер использует `../oxi-decoder/run`, локальные `model-30m`, климатические
-данные, Python-окружение эксперимента и Terrain Diffusion `e8dcb4b` из Oxidation.
+Адаптер использует `../oxi-decoder/run`, локальные `model-30m`,
+Python-окружение эксперимента и Terrain Diffusion `e8dcb4b` из Oxidation.
 `--weights` задаёт декодер. По умолчанию Coarse загружается из
 `model-30m/coarse_model/diffusion_pytorch_model.safetensors` в каталоге
 `--launcher`. Другой путь можно указать через `serve --coarse-weights PATH`.
@@ -124,21 +124,34 @@ curl -fsS -D - -o /tmp/opencode/tile.bin \
   площадь до 4 194 304. Если связь с процессом генерации потеряна, сервер
   завершает работу. Нет веб-интерфейса, авторизации, автоматического перезапуска
   и контроля таймаута зависшего воркера. Выход отличается от исходной модели:
-  другой декодер. Специальные модификации Oxidation (тектоника, равнины, реки)
-  в этот API не подключены.
+  другой декодер. По умолчанию в `serve` используется Perlin без коррекции
+  равнин. Для настроек Oxidation добавьте `--tectonic-bpp 2.727272727272727
+  --plains-bias 50`. Реки доступны в `managed`.
 
-### Расширение
+### Интеграция с Oxidation
 
-`src/lib.rs` задаёт `Stage` с собственными типами входа/выхода для каждой
-модели. `decoder::Inputs::new` принимает тензоры на устройстве для прямой
-передачи из будущей стадии Latent. Пятый канал Latent остаётся в реконструкции.
-Сейчас `tools/upstream.py` встраивается в бинарник при сборке и загружает
-только Base. Он готовит входы Coarse на CPU в FP32, передаёт их в Rust одним
-запросом на окно, восстанавливает единицы и выполняет склейку. Затем генерирует
-латенты и шум, запрашивает у Rust поправку для каждого окна декодера и вычисляет
-высоты и климат. Обмен идёт через stdin/stdout.
-В `src/http.rs` реализация `Terrain` отделена от маршрутов: её можно заменить
-при переносе остальных стадий. При правке адаптера пересоберите бинарник.
+После `bash tools/setup_terrain_diffusion.sh` в Oxidation запустите там
+`bash tools/install_oxi_runner.sh /путь/к/oxi-runner/target/release/oxi-runner /путь/к/proposed.safetensors`.
+Для CPU достаточно `cargo build --locked --release --features http`.
+Сервер запускает `managed` из каталога `terrain-diffusion`, передаёт сид,
+устройство, настройки и команду Python. Готовность подтверждается портом
+после реального прогрева. При изменении бинарника или весов меняется ключ
+дискового кэша. Для проверки используйте новое сохранение.
+
+[Конвейер](src/pipeline/mod.rs) строит поля в абсолютных координатах.
+В Rust перенесены PCG и преобразование Марсальи, тектоника и синтетический
+климат, равнины, 58 признаков и два шага trigflow. Окна Coarse (64/48),
+двух уровней Latent (64/32) и декодера (512/384) хранятся в общем LRU
+и суммируются в порядке координат. Смена сида в `serve` очищает LRU.
+Пятый канал Latent задаёт низкие частоты. Лапласова реконструкция берёт
+запас 56 пикселей и шаг 8 по обеим осям. Это сохраняет высоты при смене
+пропорций запроса. Для температуры применяется локальная регрессия по суше.
+
+[Протокол](src/peer.rs) использует два канала stdin/stdout. Rust отправляет
+встроенному [адаптеру Base](tools/base.py) входы, угол и признаки; в ответ
+получает выход сети. В `managed` этот же процесс обслуживает HTTP, карты,
+кэш готовых тайлов и планировщик водосборов Oxidation. Он получает из Rust
+склеенные поля и передаёт обратно изменённые русла для пересчёта климата.
 
 ## Замеры декодера
 
@@ -181,12 +194,18 @@ Burn Flex 1082,41 мс, PyTorch NCHW 179,89 мс, channels-last 156,12 мс.
 cargo test --locked --release --all-features
 python3 tools/test_http.py
 python3 tools/test_http.py --dtype fp16
+python3 tools/test_http.py --dtype fp16 --tectonic-bpp 2.727272727272727 --plains-bias 50
+../oxi-decoder/run 0 "$PWD/tools/test_pipeline.py"
 ../oxi-decoder/run 0 "$PWD/tools/benchmark.py" --batch 2 --dtype fp16 \
   --output "$PWD/scratch/repeat.json"
 ```
 
 `tools/test_http.py` поднимает временный сервер и проверяет реальную генерацию,
-заголовки, формат, масштаб и смену сида запросом 1×1. `tools/benchmark.py`
+заголовки, формат, точное совпадение пересечений при масштабе 1 и 2 и смену
+сида запросом 1×1. `tools/test_pipeline.py` сверяет оба шага Latent, декодер
+и реконструкцию с PyTorch при общих полях Coarse в двух режимах шума.
+Для него нужен `native_runner.py` из Oxidation в `PYTHONPATH`.
+`tools/benchmark.py`
 использует окружение экспорта, хранит временные тензоры в `scratch/`.
 Запускайте сравнения последовательно.
 
