@@ -153,7 +153,20 @@ impl Terrain for World<Peer> {
         if let Some(seed) = q.seed {
             self.change_seed(seed);
         }
+        let previous = self.timings();
+        let previous_counts = self.counts;
+        let started = std::time::Instant::now();
         let (elev, climate) = self.terrain(r, q.scale)?;
+        eprintln!(
+            "worldgen: timing terrain {:?} scale={} wall={:.1}ms {}",
+            r,
+            q.scale,
+            started.elapsed().as_secs_f64() * 1e3,
+            self.timings().summary(
+                &previous,
+                std::array::from_fn(|i| self.counts[i] - previous_counts[i]),
+            ),
+        );
         ensure!(
             elev.data.iter().chain(&climate.data).all(|x| x.is_finite()),
             "invalid terrain"

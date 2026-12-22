@@ -9,7 +9,11 @@ use crate::{Stage, coarse::Coarse, decoder::Decoder};
 use anyhow::{Result, ensure};
 use conditioning::{Conditioning, gaussian};
 use rayon::prelude::*;
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    time::{Duration, Instant},
+};
 use windows::{Cache, Key, Layer, Windows};
 
 #[derive(Debug, Clone, Copy)]
@@ -72,6 +76,96 @@ pub trait Base {
     fn predict(&mut self, x: &[f32], angle: f32, condition: &[f32]) -> Result<Vec<f32>>;
 }
 
+/// Cumulative wall time in exclusive pipeline segments. Nested upstream
+/// generation records its own leaf segments, so the fields do not double
+/// count each other; cache lookup, IPC reply encoding and HTTP serialization
+/// are outside the measured total.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Timings {
+    pub coarse_conditioning: Duration,
+    pub coarse_model: Duration,
+    pub plains: Duration,
+    pub latent_condition: Duration,
+    pub latent_noise: Duration,
+    pub latent_base: Duration,
+    pub latent_math: Duration,
+    pub decoder_noise: Duration,
+    pub decoder_z: Duration,
+    pub decoder_model: Duration,
+    pub stitch: Duration,
+    pub elevation: Duration,
+    pub climate: Duration,
+    pub resample: Duration,
+}
+
+impl Timings {
+    pub fn since(&self, previous: &Self) -> Self {
+        Self {
+            coarse_conditioning: self.coarse_conditioning - previous.coarse_conditioning,
+            coarse_model: self.coarse_model - previous.coarse_model,
+            plains: self.plains - previous.plains,
+            latent_condition: self.latent_condition - previous.latent_condition,
+            latent_noise: self.latent_noise - previous.latent_noise,
+            latent_base: self.latent_base - previous.latent_base,
+            latent_math: self.latent_math - previous.latent_math,
+            decoder_noise: self.decoder_noise - previous.decoder_noise,
+            decoder_z: self.decoder_z - previous.decoder_z,
+            decoder_model: self.decoder_model - previous.decoder_model,
+            stitch: self.stitch - previous.stitch,
+            elevation: self.elevation - previous.elevation,
+            climate: self.climate - previous.climate,
+            resample: self.resample - previous.resample,
+        }
+    }
+
+    pub fn total(&self) -> Duration {
+        self.coarse_conditioning
+            + self.coarse_model
+            + self.plains
+            + self.latent_condition
+            + self.latent_noise
+            + self.latent_base
+            + self.latent_math
+            + self.decoder_noise
+            + self.decoder_z
+            + self.decoder_model
+            + self.stitch
+            + self.elevation
+            + self.climate
+            + self.resample
+    }
+
+    pub fn summary(&self, previous: &Self, counts: [u64; 3]) -> String {
+        let d = self.since(previous);
+        let ms = |v: Duration| v.as_secs_f64() * 1e3;
+        format!(
+            "coarse_cond={:.1}ms coarse={:.1}ms plains={:.1}ms latent_cond={:.1}ms \
+             latent_noise={:.1}ms base={:.1}ms latent_math={:.1}ms decoder_noise={:.1}ms \
+             decoder_z={:.1}ms decoder={:.1}ms stitch={:.1}ms elevation={:.1}ms \
+             climate={:.1}ms resample={:.1}ms measured={:.1}ms \
+             windows(coarse={},latent={},decoder={})",
+            ms(d.coarse_conditioning),
+            ms(d.coarse_model),
+            ms(d.plains),
+            ms(d.latent_condition),
+            ms(d.latent_noise),
+            ms(d.latent_base),
+            ms(d.latent_math),
+            ms(d.decoder_noise),
+            ms(d.decoder_z),
+            ms(d.decoder_model),
+            ms(d.stitch),
+            ms(d.elevation),
+            ms(d.climate),
+            ms(d.resample),
+            ms(d.total()),
+            counts[0],
+            counts[1],
+            counts[2],
+        )
+    }
+}
+
 pub struct Settings {
     pub seed: u64,
     pub tectonic_bpp: Option<f64>,
@@ -89,6 +183,7 @@ pub struct World<B> {
     config: Settings,
     cache: Cache,
     pub counts: [u64; 3],
+    timings: Timings,
 }
 
 const LATENT_LEN: usize = 5 * 64 * 64;
@@ -118,7 +213,19 @@ impl<B: Base> World<B> {
             config,
             cache,
             counts: [0; 3],
+            timings: Timings::default(),
         })
+    }
+
+    pub fn timings(&self) -> Timings {
+        self.timings
+    }
+
+    fn stitch(&mut self, windows: &Windows, rect: Rect) -> Grid {
+        let started = Instant::now();
+        let grid = windows.stitch(rect);
+        self.timings.stitch += started.elapsed();
+        grid
     }
 
     pub fn change_seed(&mut self, seed: u64) {
@@ -168,7 +275,10 @@ impl<B: Base> World<B> {
     }
 
     fn coarse_window(&mut self, (i, j): Key) -> Result<Vec<f32>> {
+        let started = Instant::now();
         let (noise, condition, labels) = self.conditioning.inputs(self.config.seed, i * 48, j * 48);
+        self.timings.coarse_conditioning += started.elapsed();
+        let started = Instant::now();
         let inputs = self.coarse.upload(noise, condition, labels)?;
         let mut output = self.coarse.forward(inputs)?.try_into_vec_as::<f32>()?;
         // Pinned WorldPipeline config, including the depth -> fifth percentile transform.
@@ -180,6 +290,7 @@ impl<B: Base> World<B> {
         for p in 0..4096 {
             output[4096 + p] = output[p] - output[4096 + p];
         }
+        self.timings.coarse_model += started.elapsed();
         self.counts[0] += 1;
         Ok(output)
     }
@@ -191,26 +302,20 @@ impl<B: Base> World<B> {
             .map(|&r| if bias == 0 { r } else { r.padded() })
             .collect();
         let windows = self.windows(Layer::Coarse, &needed)?;
-        Ok(rects
-            .iter()
-            .zip(needed)
-            .map(|(&r, padded)| {
-                let raw = windows.stitch(padded);
-                if bias == 0 {
-                    raw
-                } else {
-                    r.grid(conditioning::plains(
-                        self.config.seed,
-                        bias,
-                        r.i,
-                        r.j,
-                        r.h,
-                        r.w,
-                        &raw.data,
-                    ))
-                }
-            })
-            .collect())
+        let mut out = Vec::with_capacity(rects.len());
+        for (&r, padded) in rects.iter().zip(&needed) {
+            let raw = self.stitch(&windows, *padded);
+            if bias == 0 {
+                out.push(raw);
+            } else {
+                let started = Instant::now();
+                let data =
+                    conditioning::plains(self.config.seed, bias, r.i, r.j, r.h, r.w, &raw.data);
+                self.timings.plains += started.elapsed();
+                out.push(r.grid(data));
+            }
+        }
+        Ok(out)
     }
 
     pub fn coarse_field(&mut self, rect: Rect) -> Result<Grid> {
@@ -254,11 +359,14 @@ impl<B: Base> World<B> {
             .wrapping_add(if second { 5820 } else { 5819 });
         let mut result = Vec::with_capacity(keys.len());
         for batch in rects.chunks(self.config.latent_batch) {
+            let started = Instant::now();
             let mut labels = Vec::with_capacity(58 * batch.len());
             for grid in &conds[result.len()..result.len() + batch.len()] {
                 labels.extend(latent_condition(&grid.data));
             }
+            self.timings.latent_condition += started.elapsed();
             let mut x = vec![0.; batch.len() * LATENT_LEN];
+            let started = Instant::now();
             x.par_chunks_mut(LATENT_LEN)
                 .zip(batch)
                 .for_each(|(dst, &r)| {
@@ -269,14 +377,19 @@ impl<B: Base> World<B> {
                             cos * sample.as_ref().map_or(0., |grid| grid.data[p]) + sin * noise[p];
                     }
                 });
+            self.timings.latent_noise += started.elapsed();
+            let started = Instant::now();
             let pred = self.base.predict(&x, angle, &labels)?;
+            self.timings.latent_base += started.elapsed();
             ensure!(pred.len() == x.len(), "bad Base output size");
+            let started = Instant::now();
             // Both the input and result are divided by sigma_data. The original
             // pipeline negates the network output before subtracting it.
             for (v, y) in x.iter_mut().zip(pred) {
                 *v = cos * *v + sin * y;
             }
             result.extend(x.as_chunks::<LATENT_LEN>().0.iter().map(|a| a.to_vec()));
+            self.timings.latent_math += started.elapsed();
             self.counts[1] += batch.len() as u64;
         }
         Ok(result)
@@ -299,13 +412,16 @@ impl<B: Base> World<B> {
         for batch in rects.chunks(n) {
             let mut z = Vec::with_capacity(n * 4 * 4096);
             let mut noise = vec![0.; batch.len() * 512 * 512];
+            let started = Instant::now();
             noise
                 .par_chunks_mut(512 * 512)
                 .zip(batch)
                 .for_each(|(dst, r)| {
                     conditioning::gaussian_into(seed, r.i * 8, r.j * 8, 512, dst);
                 });
+            self.timings.decoder_noise += started.elapsed();
             noise.reserve((n - batch.len()) * 512 * 512);
+            let started = Instant::now();
             for &r in batch {
                 z.extend_from_slice(&latents.stitch(r).data[..4 * 4096]);
             }
@@ -314,6 +430,8 @@ impl<B: Base> World<B> {
                 z.extend_from_within(..4 * 4096);
                 noise.extend_from_within(..512 * 512);
             }
+            self.timings.decoder_z += started.elapsed();
+            let started = Instant::now();
             let y = Decoder::read(self.decoder.forward(self.decoder.upload(z, noise)?)?)?;
             result.extend(
                 y.as_chunks::<{ 512 * 512 }>()
@@ -322,6 +440,7 @@ impl<B: Base> World<B> {
                     .take(batch.len())
                     .map(|window| window.to_vec()),
             );
+            self.timings.decoder_model += started.elapsed();
             self.counts[2] += batch.len() as u64;
         }
         Ok(result)
@@ -347,7 +466,8 @@ impl<B: Base> World<B> {
     }
 
     pub fn latent_elevation(&mut self, rect: Rect) -> Result<Grid> {
-        let mut grid = self.windows(Layer::Latent, &[rect])?.stitch(rect);
+        let windows = self.windows(Layer::Latent, &[rect])?;
+        let mut grid = self.stitch(&windows, rect);
         grid.data.drain(..4 * rect.h * rect.w);
         for v in &mut grid.data {
             *v = *v * 38.6 - 31.4;
@@ -357,14 +477,22 @@ impl<B: Base> World<B> {
 
     pub fn elevation(&mut self, rect: Rect) -> Result<Grid> {
         let (hr, lr) = reconstruct::elev_bounds(rect);
-        let residual = self.windows(Layer::Residual, &[hr])?.stitch(hr);
-        let latents = self.windows(Layer::Latent, &[lr])?.stitch(lr);
-        Ok(reconstruct::elevation(rect, &residual, &latents))
+        let residual_windows = self.windows(Layer::Residual, &[hr])?;
+        let residual = self.stitch(&residual_windows, hr);
+        let latent_windows = self.windows(Layer::Latent, &[lr])?;
+        let latents = self.stitch(&latent_windows, lr);
+        let started = Instant::now();
+        let grid = reconstruct::elevation(rect, &residual, &latents);
+        self.timings.elevation += started.elapsed();
+        Ok(grid)
     }
 
     pub fn climate(&mut self, rect: Rect, elev: &Grid) -> Result<Grid> {
         let coarse = self.coarse_field(reconstruct::climate_bounds(rect))?;
-        Ok(reconstruct::climate(elev, &coarse))
+        let started = Instant::now();
+        let grid = reconstruct::climate(elev, &coarse);
+        self.timings.climate += started.elapsed();
+        Ok(grid)
     }
 
     pub fn terrain(&mut self, rect: Rect, scale: u32) -> Result<(Grid, Grid)> {
@@ -379,10 +507,13 @@ impl<B: Base> World<B> {
         if scale == 1 {
             Ok((elev, climate))
         } else {
-            Ok((
+            let started = Instant::now();
+            let out = (
                 reconstruct::resample(rect, scale, &elev),
                 reconstruct::resample(rect, scale, &climate),
-            ))
+            );
+            self.timings.resample += started.elapsed();
+            Ok(out)
         }
     }
 }

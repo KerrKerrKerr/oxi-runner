@@ -3,6 +3,7 @@
 import os
 import struct
 import sys
+import time
 
 if __name__ == "__main__":
     pipe = os.fdopen(os.dup(1), "wb")
@@ -45,11 +46,17 @@ class Base:
                 if os.environ.get("VS_TERRAIN_DIFFUSION_NO_CUDAGRAPH") != "1":
                     self.net = fast._CUDAGraphModel(net, batch, name="base_model")
         self.batch = batch
+        self.calls = 0
+        self.read_s = 0.0
+        self.forward_s = 0.0
+        self.write_s = 0.0
+        self.reported = time.monotonic()
         stream.write(b"OXI3" + bytes([batch, decoder]))
         stream.flush()
 
     @torch.inference_mode()
     def predict(self):
+        started = time.perf_counter()
         n, angle = struct.unpack("<Bf", read(5))
         if not 1 <= n <= self.batch:
             raise ValueError(f"invalid Base batch {n}")
@@ -60,6 +67,8 @@ class Base:
 
         cond = tensor(58).view(n, 58)
         x = tensor(5 * 64 * 64).view(n, 5, 64, 64)
+        self.read_s += time.perf_counter() - started
+        started = time.perf_counter()
         # Use the same convolution shapes for sparse cache misses and cold
         # batches even when CUDA graphs are disabled or unavailable.
         if n < self.batch:
@@ -68,12 +77,31 @@ class Base:
             cond = torch.cat((cond, cond[:1].expand(pad, -1)))
         labels = torch.full((self.batch,), angle, device=self.device, dtype=self.dtype)
         y = self.net(x, noise_labels=labels, conditional_inputs=[cond])
+        if self.device.startswith("cuda"):
+            torch.cuda.synchronize()
+        self.forward_s += time.perf_counter() - started
         if y.shape != x.shape:
             raise ValueError(f"invalid Base shape {y.shape}")
+        started = time.perf_counter()
         self.stream.write(
             y[:n].float().cpu().numpy().astype("<f4", copy=False).tobytes()
         )
         self.stream.flush()
+        self.write_s += time.perf_counter() - started
+        self.calls += 1
+        now = time.monotonic()
+        if now - self.reported >= 10:
+            print(
+                "worldgen: base timing "
+                f"calls={self.calls} read={self.read_s * 1e3:.1f}ms "
+                f"forward={self.forward_s * 1e3:.1f}ms "
+                f"write={self.write_s * 1e3:.1f}ms",
+                file=sys.stderr,
+                flush=True,
+            )
+            self.calls = 0
+            self.read_s = self.forward_s = self.write_s = 0.0
+            self.reported = now
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ use oxi_runner::{
     coarse::Coarse,
     decoder::Decoder,
     file,
-    pipeline::{Base, Grid, Rect, Settings, World},
+    pipeline::{Base, Grid, Rect, Settings, Timings, World},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,6 +15,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    time::{Duration, Instant},
 };
 
 pub const COARSE: &str = "model-30m/coarse_model/diffusion_pytorch_model.safetensors";
@@ -148,6 +149,27 @@ impl Base for Peer {
     }
 }
 
+fn timing_line(
+    world: &World<Peer>,
+    previous: &Timings,
+    previous_counts: [u64; 3],
+    requests: [u64; 8],
+) -> String {
+    let counts = std::array::from_fn(|i| world.counts[i] - previous_counts[i]);
+    format!(
+        "worldgen: timing requests(C={},L={},E={},K={},T={},F={},D={},P={}) {}",
+        requests[0],
+        requests[1],
+        requests[2],
+        requests[3],
+        requests[4],
+        requests[5],
+        requests[6],
+        requests[7],
+        world.timings().summary(previous, counts),
+    )
+}
+
 fn recipe(weights: &Path) -> Result<String> {
     // Namespace disk plans by actual executable and checkpoint contents.
     let mut hash = Sha256::new();
@@ -203,11 +225,21 @@ pub fn managed(
         .unwrap_or(default_cache);
     let mut world = Peer::spawn(&mut cmd, decoder, coarse, seed, bpp, bias, cache)?;
     let mut ready = false;
+    let mut timing_started = Instant::now();
+    let mut timing_previous = world.timings();
+    let mut timing_counts = world.counts;
+    let mut timing_requests = [0u64; 8];
     loop {
         // A finite planner (e.g. a reference comparison) may exit between
         // requests. EOF inside any frame is always an error.
         let mut tag = [0];
         if world.base.rx.read(&mut tag)? == 0 {
+            if timing_requests.iter().sum::<u64>() > 0 {
+                eprintln!(
+                    "{}",
+                    timing_line(&world, &timing_previous, timing_counts, timing_requests)
+                );
+            }
             let status = world.base.child.wait()?;
             ensure!(status.success(), "planner exited with {status}");
             return Ok(());
@@ -262,6 +294,27 @@ pub fn managed(
                 world.base.reply(world.counts, &grids)?;
             }
             _ => bail!("unknown planner request {tag}"),
+        }
+        let slot = match tag {
+            b'C' => 0,
+            b'L' => 1,
+            b'E' => 2,
+            b'K' => 3,
+            b'T' => 4,
+            b'F' => 5,
+            b'D' => 6,
+            _ => 7,
+        };
+        timing_requests[slot] += 1;
+        if timing_started.elapsed() >= Duration::from_secs(5) {
+            eprintln!(
+                "{}",
+                timing_line(&world, &timing_previous, timing_counts, timing_requests)
+            );
+            timing_started = Instant::now();
+            timing_previous = world.timings();
+            timing_counts = world.counts;
+            timing_requests = [0; 8];
         }
     }
 }
