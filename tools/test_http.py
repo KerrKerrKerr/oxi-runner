@@ -15,6 +15,7 @@ p = argparse.ArgumentParser()
 p.add_argument("--exe", type=Path, default=root / "target/release/oxi-runner")
 p.add_argument("--experiment", type=Path, default=root.parent / "oxi-decoder")
 p.add_argument("--device", default="cuda")
+p.add_argument("--dtype", choices=["fp16", "fp32"], default="fp32")
 opts = p.parse_args()
 
 
@@ -46,6 +47,8 @@ proc = subprocess.Popen(
         opts.experiment / "handoff/reference/proposed.safetensors",
         "--device",
         opts.device,
+        "--dtype",
+        opts.dtype,
         "serve",
         "--port",
         "0",

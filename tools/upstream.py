@@ -4,11 +4,12 @@ import json
 import os
 import sys
 
-pipe = os.fdopen(os.dup(1), "wb")
-os.dup2(2, 1)
-worker, seed = sys.argv[1:]
-if worker.startswith("GPU-"):
-    os.environ["CUDA_VISIBLE_DEVICES"] = worker
+if __name__ == "__main__":
+    pipe = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)
+    worker, seed = sys.argv[1:]
+    if worker.startswith("GPU-"):
+        os.environ["CUDA_VISIBLE_DEVICES"] = worker
 
 import numpy as np
 import torch
@@ -20,7 +21,52 @@ from terrain_diffusion.inference.world_pipeline import (
 )
 
 
+def coarse_inputs(world, ctx, means, stds):
+    # Keep host inputs in FP32 independently of the Base worker's precision.
+    # WorldPipeline requires pool_size to divide the stride exactly.
+    _, i, j = ctx
+    i, j = i * 48, j * 48
+    indices = [0, 2, 3, 4, 5]
+    raw = world._conditioning_model_input(i, i + 64, j, j + 64)
+    raw = (raw - means[indices, None, None]) / stds[indices, None, None]
+
+    def noise(seed, channels):
+        return torch.as_tensor(
+            gaussian_noise_patch(
+                seed, i, j, 64, 64, channels=channels, tile_h=64, tile_w=64
+            ),
+            dtype=torch.float32,
+        )
+
+    angles = torch.tensor(world.kwargs["cond_snr"]).atan()
+    labels = (angles.tan() / 8).log()
+    angles = angles.view(5, 1, 1)
+    condition = angles.cos() * raw + angles.sin() * noise(world.seed, 5)
+    return noise(world.seed + 1, 6), condition, labels
+
+
 class HybridWorld(WorldPipeline):
+    def _coarse_inference(
+        self, ctx, scheduler, weight_window, t_cond, cond_inputs, pool_size=1
+    ):
+        means = torch.tensor(self.kwargs["coarse_means"])
+        stds = torch.tensor(self.kwargs["coarse_stds"])
+        fields = coarse_inputs(self, ctx, means, stds)
+        assert [tuple(x.shape) for x in fields] == [(6, 64, 64), (5, 64, 64), (5,)]
+        pipe.write(b"C")
+        for field in fields:
+            pipe.write(field.float().cpu().numpy().astype("<f4", copy=False).tobytes())
+        pipe.flush()
+        data = sys.stdin.buffer.read(6 * 64 * 64 * 4)
+        if len(data) != 6 * 64 * 64 * 4:
+            raise EOFError("Rust Coarse disconnected")
+        sample = torch.from_numpy(np.frombuffer(data, "<f4").copy().reshape(6, 64, 64))
+        sample = sample * stds[:, None, None] + means[:, None, None]
+        sample[1] = sample[0] - sample[1]
+        if pool_size > 1:
+            sample = self._pool_coarse_conditioning(sample, pool_size)
+        return torch.cat([sample * weight_window[None], weight_window[None]])
+
     def _decoder_inference(
         self, ctx, latents, scheduler, weight_window, t_list, tile_size, tile_stride
     ):
@@ -71,15 +117,11 @@ def run():
     )
     world = HybridWorld(**config)
     assert world.native_resolution == 30 and world.latent_compression == 8
-    for attr, folder in (
-        ("coarse_model", world.COARSE_MODEL_FOLDER),
-        ("base_model", world.BASE_MODEL_FOLDER),
-    ):
-        net = EDMUnet2D.from_pretrained(path, subfolder=folder)
-        setattr(world, attr, net.eval().requires_grad_(False))
+    net = EDMUnet2D.from_pretrained(path, subfolder=world.BASE_MODEL_FOLDER)
+    world.base_model = net.eval().requires_grad_(False)
     world._apply_dtype_and_compile()
     with world.to(device).bind() as world:
-        pipe.write(b"OXI1")
+        pipe.write(b"OXI2")
         pipe.flush()
         for line in sys.stdin.buffer:
             q = json.loads(line)
@@ -100,4 +142,5 @@ def run():
             pipe.flush()
 
 
-run()
+if __name__ == "__main__":
+    run()

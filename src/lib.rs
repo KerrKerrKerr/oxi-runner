@@ -1,4 +1,5 @@
 //! Terrain Diffusion inference, independent of transport and the game server.
+pub mod coarse;
 pub mod decoder;
 pub mod file;
 

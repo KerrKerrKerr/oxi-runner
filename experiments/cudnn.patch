@@ -32,7 +32,7 @@
 +mod oxi_cudnn;
  use burn_std::Shape;
 @@ -62,1 +64,7 @@
-+    if std::env::var_os("OXI_CUDNN").is_some() {
++    if bias.is_some() && std::env::var_os("OXI_CUDNN").is_some() {
 +        assert!(N == 2 && options.groups == 1 && options.stride == [1; N]
 +            && options.dilation == [1; N] && options.padding == [(1, 1); N]);
 +        let out = oxi_cudnn::run(input, weight, bias.unwrap());

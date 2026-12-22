@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use burn::tensor::{Device, FloatDType};
 use clap::{Parser, Subcommand, ValueEnum};
-use oxi_runner::{Stage, decoder::Decoder, file};
+use oxi_runner::{Stage, coarse::Coarse, decoder::Decoder, file};
 use safetensors::SafeTensors;
 use serde_json::json;
 use std::{path::PathBuf, time::Instant};
@@ -23,7 +23,7 @@ enum Precision {
 }
 
 #[derive(Parser)]
-#[command(version, about = "Terrain Diffusion • Proposed decoder")]
+#[command(version, about = "Terrain Diffusion • Coarse and Proposed decoder")]
 struct Args {
     #[arg(long)]
     weights: PathBuf,
@@ -37,6 +37,15 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Mode {
+    /// Sample a normalized 6-channel Coarse window from the original weights.
+    Coarse {
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Additional timed, synchronized windows after the first pass.
+        #[arg(long, default_value_t = 0)]
+        runs: usize,
+    },
     /// Decode one or more single-window safetensors as a batch.
     Decode {
         #[arg(long)]
@@ -58,7 +67,7 @@ enum Mode {
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
     },
-    /// Terrain Diffusion compatible HTTP with a persistent Coarse/Latent worker.
+    /// Terrain Diffusion compatible HTTP with a persistent Latent worker.
     #[cfg(feature = "http")]
     Serve(http::Options),
 }
@@ -78,10 +87,49 @@ fn main() -> Result<()> {
         Precision::Fp32 => FloatDType::F32,
         Precision::Fp16 => FloatDType::F16,
     };
-    let model = Decoder::load(&args.weights, device.clone(), dtype)?;
-    model.sync()?;
-    let init_ms = elapsed(started);
     let (paths, output, warmup, runs, graph) = match args.command {
+        Mode::Coarse {
+            input,
+            output,
+            runs,
+        } => {
+            ensure!(
+                output != input && output != args.weights,
+                "refusing to overwrite inputs"
+            );
+            let model = Coarse::load(&args.weights, device.clone(), dtype)?;
+            let bytes = std::fs::read(&input).with_context(|| input.display().to_string())?;
+            let data = SafeTensors::deserialize(&bytes)?;
+            let inputs = model.upload(
+                file::floats(&data, "noise", &[1, 6, 64, 64])?,
+                file::floats(&data, "condition", &[1, 5, 64, 64])?,
+                file::floats(&data, "labels", &[5])?.try_into().unwrap(),
+            )?;
+            device.sync()?;
+            let init_ms = elapsed(started);
+            let start = Instant::now();
+            let mut y = model.forward(inputs.clone())?;
+            device.sync()?;
+            let first_ms = elapsed(start);
+            let mut times = Vec::new();
+            for _ in 0..runs {
+                let start = Instant::now();
+                y = model.forward(inputs.clone())?;
+                device.sync()?;
+                times.push(elapsed(start));
+            }
+            let values = y.try_into_vec_as::<f32>()?;
+            ensure!(
+                values.iter().all(|v| v.is_finite()),
+                "non-finite Coarse result"
+            );
+            file::save_named(&output, "sample", &[1, 6, 64, 64], &values)?;
+            println!(
+                "{}",
+                json!({"init_ms":init_ms, "first_ms":first_ms, "times_ms":times})
+            );
+            return Ok(());
+        }
         Mode::Decode { inputs, output } => (inputs, Some(output), 0, 0, false),
         Mode::Bench {
             inputs,
@@ -98,9 +146,17 @@ fn main() -> Result<()> {
             (inputs, output, warmup, runs, graph)
         }
         #[cfg(feature = "http")]
-        Mode::Serve(opts) => return http::serve(opts, model, args.device),
+        Mode::Serve(opts) => {
+            let model = Decoder::load(&args.weights, device.clone(), dtype)?;
+            let coarse = Coarse::load(&opts.coarse_path()?, device, dtype)?;
+            model.sync()?;
+            return http::serve(opts, model, coarse, args.device);
+        }
     };
 
+    let model = Decoder::load(&args.weights, device.clone(), dtype)?;
+    model.sync()?;
+    let init_ms = elapsed(started);
     let batch = paths.len();
     let (mut z, mut noise) = (Vec::new(), Vec::new());
     let mut references = Vec::new();

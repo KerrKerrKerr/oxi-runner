@@ -3,6 +3,7 @@ use super::Backend;
 use anyhow::{Context, Result, bail, ensure};
 use oxi_runner::{
     Stage,
+    coarse::{CONDITION_LEN, Coarse, NOISE_LEN},
     decoder::{Decoder, PIXELS, Z_LEN},
     file,
 };
@@ -21,11 +22,27 @@ pub struct Options {
     /// Path to the experiment's environment launcher (./run cpu|0 SCRIPT ...).
     #[arg(long)]
     launcher: PathBuf,
+    /// Original 30 m Coarse SafeTensors (defaults to model-30m beside the launcher).
+    #[arg(long)]
+    coarse_weights: Option<PathBuf>,
     /// GPU id understood by the launcher; defaults to the decoder's first visible GPU.
     #[arg(long)]
     worker_device: Option<String>,
     #[arg(long, default_value_t = 12345)]
     seed: u64,
+}
+
+impl Options {
+    pub fn coarse_path(&self) -> Result<PathBuf> {
+        if let Some(path) = &self.coarse_weights {
+            return Ok(path.clone());
+        }
+        let launcher = self.launcher.canonicalize().context("resolve launcher")?;
+        Ok(launcher
+            .parent()
+            .context("missing launcher directory")?
+            .join("model-30m/coarse_model/diffusion_pytorch_model.safetensors"))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -94,6 +111,7 @@ struct Hybrid {
     input: ChildStdin,
     output: ChildStdout,
     decoder: Decoder,
+    coarse: Coarse,
 }
 
 impl Drop for Hybrid {
@@ -104,7 +122,7 @@ impl Drop for Hybrid {
 }
 
 impl Hybrid {
-    fn start(opts: &Options, decoder: Decoder, backend: Backend) -> Result<Self> {
+    fn start(opts: &Options, decoder: Decoder, coarse: Coarse, backend: Backend) -> Result<Self> {
         let worker = match opts.worker_device.as_deref() {
             Some(id) => id.to_string(),
             None => match backend {
@@ -145,13 +163,14 @@ impl Hybrid {
             input,
             output,
             decoder,
+            coarse,
         };
         let mut ready = [0; 4];
         model
             .output
             .read_exact(&mut ready)
             .context("terrain worker startup")?;
-        ensure!(&ready == b"OXI1", "bad worker handshake");
+        ensure!(&ready == b"OXI2", "bad worker handshake");
         Ok(model)
     }
 
@@ -171,6 +190,20 @@ impl Terrain for Hybrid {
             let mut tag = [0; 1];
             self.output.read_exact(&mut tag)?;
             match tag[0] {
+                b'C' => {
+                    let noise = self.values(NOISE_LEN)?;
+                    let condition = self.values(CONDITION_LEN)?;
+                    let labels = self.values(5)?.try_into().unwrap();
+                    let out = self
+                        .coarse
+                        .forward(self.coarse.upload(noise, condition, labels)?)?;
+                    let sample = out.try_into_vec_as::<f32>()?;
+                    ensure!(
+                        sample.len() == NOISE_LEN && sample.iter().all(|v| v.is_finite()),
+                        "bad Coarse output"
+                    );
+                    self.input.write_all(&file::encode(&sample))?;
+                }
                 b'D' => {
                     let z = self.values(Z_LEN)?;
                     let noise = self.values(PIXELS)?;
@@ -221,11 +254,11 @@ fn route(model: &mut impl Terrain, url: &str) -> Result<Reply> {
     }
 }
 
-pub fn serve(opts: Options, decoder: Decoder, backend: Backend) -> Result<()> {
-    let mut model = Hybrid::start(&opts, decoder, backend)?;
+pub fn serve(opts: Options, decoder: Decoder, coarse: Coarse, backend: Backend) -> Result<()> {
+    let mut model = Hybrid::start(&opts, decoder, coarse, backend)?;
     let server = Server::http(("0.0.0.0", opts.port)).map_err(|e| anyhow::anyhow!("{e}"))?;
     eprintln!(
-        "listening on {} (Rust decoder + upstream Coarse/Latent)",
+        "listening on {} (Rust Coarse and decoder + upstream Latent)",
         server.server_addr()
     );
     for request in server.incoming_requests() {

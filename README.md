@@ -1,9 +1,10 @@
 # oxi-runner
 
-Отдельный эксперимент с Terrain Diffusion 30 м. Декодер `LowResDecoder("proposed")`
-выполняется на Rust с Burn 0.22.1. Для `decode` и `bench` достаточно бинарника,
-весов и входных тензоров. В режиме `serve` Rust принимает HTTP и выполняет
-декодер, а остальные стадии пока вычисляет постоянный процесс Python.
+Отдельный эксперимент с Terrain Diffusion 30 м. Исходная Coarse и декодер
+`LowResDecoder("proposed")` работают на Rust с Burn 0.22.1. Для `coarse`,
+`decode` и `bench` достаточно бинарника, весов и входных тензоров. В режиме
+`serve` Rust принимает HTTP и выполняет обе модели. Base (Latent) и обработка
+карт пока требуют постоянного процесса Python.
 
 Для ускоренной сборки на CMP 50HX см. [эксперимент с CubeK](#ускорение-на-turing).
 Обычный `cargo build` оставляет штатный выбор ядер Burn.
@@ -29,15 +30,61 @@ CPU — Burn Flex. Флаг `cuda` включает CubeCL CUDA, `tuned` доп�
 Rust 1.100.1, Linux x86-64. Сохраните `Cargo.lock`: `llvm-sys` 231.0.2
 совместим с `pliron-llvm` 0.19.0, а с 231.0.6 не собираются импорты
 инициализации LLVM. Первичная сборка CUDA скачивает LLVM через Tracel.
-При выборе GPU учитывайте текущие процессы: на хосте обучение использует GPU 3.
 
-Веса: 60 FP32-тензоров `net.*`, ядра OIHW, 3 068 548 параметров. Каждый
+Веса декодера: 60 FP32-тензоров `net.*`, ядра OIHW, 3 068 548 параметров. Каждый
 входной SafeTensors содержит `z [1,4,64,64]` и `noise [1,1,512,512]`, FP32 NCHW.
 Файлы объединяются по оси batch. `decode` пишет `residual [B,1,512,512]`
 в FP32 — нормализованную поправку до весов перекрытия. `bench` также читает
 `expected [1,1,512,512]` для сравнения с эталонным выходом ученика.
 Эти числа выражены в единицах поправки; высоты в метрах появляются после
 склейки и лапласовой реконструкции.
+
+## Coarse 30 м
+
+[Реализация](src/coarse.rs) читает оригинальный `diffusion_pytorch_model.safetensors`
+(2 797 960 параметров, всего 54 тензора FP32 с буферами,
+SHA-256 `f88cdc26c70a2c73ee4c91088b8cec3f45202fc452682ac759554b099c5c2f33`).
+Конвертация и обучение не нужны. Нормализация MPConv и коэффициенты усиления
+учитываются при загрузке. Три тензора ветви `logvar` при генерации не используются.
+Названия слоёв `16x16` взяты из чекпойнта; как в `WorldPipeline`, окно 64×64,
+шаг окна 48. Все 20 шагов DPM-Solver++ выполняет Rust. При `--dtype fp16`
+свёртки работают в FP16, состояние решателя и расчёт эмбеддингов остаются в FP32.
+
+Входной SafeTensors: `noise [1,6,64,64]` (стандартный нормальный шум),
+`condition [1,5,64,64]` (нормализованная карта с подмешанным шумом),
+`labels [5]` (`log(tan(t_cond)/8)`), всё FP32. Результат `sample [1,6,64,64]`
+в FP32 после деления на `sigma_data`, до перевода в физические единицы и склейки.
+
+```bash
+# Проверка с оригинальным WorldPipeline заодно создаёт примеры для CLI.
+taskset -c 0-7 ../oxi-decoder/run cpu "$PWD/tools/test_coarse.py" \
+  --exe "$PWD/target/cpu/release/oxi-runner" --runs 1 cpu-fp32
+../oxi-decoder/run 0 "$PWD/tools/test_coarse.py" --runs 5 cuda-fp32 cuda-fp16
+
+# Самостоятельный запуск без Python:
+weights=../oxi-decoder/model-30m/coarse_model/diffusion_pytorch_model.safetensors
+target/release/oxi-runner --device cuda --dtype fp16 --weights "$weights" \
+  coarse scratch/coarse-12345/input.safetensors --output scratch/sample.safetensors --runs 5
+```
+
+`tools/test_coarse.py` сверяет входы HTTP-адаптера с эталоном FP32 и
+сравнивает все шесть каналов после 20 шагов с исходной `WorldPipeline`
+на CPU. Два окна с разными сидами, координатами и настройками `cond_snr`.
+В таблице — худшие ошибки из двух окон в нормализованных единицах и
+медианы повторов для каждого окна. Измерен только `forward` с синхронизацией,
+без загрузки входов и расчёта эмбеддингов. На CPU один повтор после первого
+прохода, на CUDA пять. Первый проход CUDA с автоподбором занимает 8–14 с.
+
+| Backend | MAE | Макс. отклонение | Время на окно, мс |
+|---|---:|---:|---:|
+| [Flex FP32, Xeon E5-2670 v3, 8 потоков](results/coarse-cpu.json) | 0,00000782 | 0,000350 | 6744 / 6818 |
+| [CUDA FP32, CMP 50HX](results/coarse-cuda.json) | 0,00000784 | 0,000349 | 1030 / 1031 |
+| [CUDA FP16, CMP 50HX](results/coarse-cuda.json) | 0,000900 | 0,04520 | 88,1 / 73,3 |
+
+В [экспериментальной сборке с fusion](results/coarse-fusion482.json)
+и `OXI_TILES=4,8,2` FP16 дал 77,9 / 67,7 мс (10 повторов, без CUDA Graphs).
+На этих двух окнах максимальная MAE составила 0,000876. Время первого вызова
+и выбор ядер меняются между запусками; штатная сборка не требует патча.
 
 ## HTTP API
 
@@ -50,9 +97,12 @@ target/release/oxi-runner --device cuda --dtype fp16 --weights "$ref/proposed.sa
 Сервер слушает `0.0.0.0`, без авторизации, для доверенной сети.
 Адаптер использует `../oxi-decoder/run`, локальные `model-30m`, климатические
 данные, Python-окружение эксперимента и Terrain Diffusion `e8dcb4b` из Oxidation.
-`--worker-device cpu` позволяет отдельно выбрать CPU для Coarse/Latent.
-По умолчанию на CUDA обе части используют один UUID, Python считает в FP16.
-`--dtype` управляет точностью декодера. Пример запроса:
+`--weights` задаёт декодер. По умолчанию Coarse загружается из
+`model-30m/coarse_model/diffusion_pytorch_model.safetensors` в каталоге
+`--launcher`. Другой путь можно указать через `serve --coarse-weights PATH`.
+`--device` и `--dtype` применяются к обеим моделям Burn.
+`--worker-device cpu` позволяет отдельно выбрать CPU для Base. По умолчанию
+на CUDA обе части используют один UUID, Base работает в FP16. Пример запроса:
 
 ```bash
 curl -fsS http://127.0.0.1:8000/health
@@ -82,13 +132,15 @@ curl -fsS -D - -o /tmp/opencode/tile.bin \
 `src/lib.rs` задаёт `Stage` с собственными типами входа/выхода для каждой
 модели. `decoder::Inputs::new` принимает тензоры на устройстве для прямой
 передачи из будущей стадии Latent. Пятый канал Latent остаётся в реконструкции.
-Сейчас `tools/upstream.py` встраивается в бинарник при сборке, загружает
-только Coarse и Base, генерирует латенты и шум, запрашивает у Rust поправку
-для каждого окна через stdin/stdout и выполняет склейку и вычисление климата.
+Сейчас `tools/upstream.py` встраивается в бинарник при сборке и загружает
+только Base. Он готовит входы Coarse на CPU в FP32, передаёт их в Rust одним
+запросом на окно, восстанавливает единицы и выполняет склейку. Затем генерирует
+латенты и шум, запрашивает у Rust поправку для каждого окна декодера и вычисляет
+высоты и климат. Обмен идёт через stdin/stdout.
 В `src/http.rs` реализация `Terrain` отделена от маршрутов: её можно заменить
 при переносе остальных стадий. При правке адаптера пересоберите бинарник.
 
-## Замеры
+## Замеры декодера
 
 Чекпойнт **100319**, SHA-256 весов `81cca6d4c1baecb4428e167213f6b3e74784675fa64577d4a87e59a537974db2`.
 NVIDIA CMP 50HX, sm_75, драйвер 610.43.03. Один GPU 0, отдельные процессы
@@ -128,6 +180,7 @@ Burn Flex 1082,41 мс, PyTorch NCHW 179,89 мс, channels-last 156,12 мс.
 ```bash
 cargo test --locked --release --all-features
 python3 tools/test_http.py
+python3 tools/test_http.py --dtype fp16
 ../oxi-decoder/run 0 "$PWD/tools/benchmark.py" --batch 2 --dtype fp16 \
   --output "$PWD/scratch/repeat.json"
 ```
@@ -153,7 +206,7 @@ python3 tools/test_http.py
 по-прежнему выбирает реализацию ядра. При `4,8,2` стали доступны MMA/CMMA.
 `burn/fusion` объединяет поэлементные операции. `bench --graph` записывает
 граф один раз и повторяет его на фиксированных буферах. При отказе аппаратного
-захвата замер завершается ошибкой. В `decode` и `serve` графов нет.
+захвата замер завершается ошибкой. В `decode`, `coarse` и `serve` графов нет.
 
 ### FP16, чекпойнт 100319
 
@@ -209,14 +262,16 @@ CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 0 --query-gpu=uuid --format=csv,noheader)"
   bench --graph "$ref/mountains.safetensors"
 taskset -c 4-7 ../oxi-decoder/run 0 "$PWD/tools/benchmark.py" --graph \
   --exe "$PWD/scratch/fusion" --batch 4 --dtype fp16 --output "$PWD/scratch/check.json"
+taskset -c 10-17 ../oxi-decoder/run 0 "$PWD/tools/test_coarse.py" \
+  --exe "$PWD/scratch/fusion" --runs 10 cuda-fp16
 ../oxi-decoder/run 1 "$PWD/experiments/heights.py" \
   "$PWD/scratch/fusion" "$PWD/scratch/heights.json"
 ```
 
 Для сравнения без fusion замените `fusion` на `plane` в команде сборки
-и имени бинарника. Применяйте патч только для экспериментов с этим декодером:
+и имени бинарника. Применяйте патч только для экспериментов:
 он меняет выбор размеров для всех вызовов данного подборщика в процессе.
-На других GPU, CPU и моделях Coarse/Latent результаты требуют отдельной проверки.
+На других GPU и на модели Latent результаты требуют отдельной проверки.
 
 ### Контроль с cuDNN
 

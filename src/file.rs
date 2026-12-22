@@ -26,9 +26,13 @@ pub fn encode(v: &[f32]) -> Vec<u8> {
 }
 
 pub fn save(path: &Path, shape: &[usize], values: &[f32]) -> Result<()> {
+    save_named(path, "residual", shape, values)
+}
+
+pub fn save_named(path: &Path, name: &str, shape: &[usize], values: &[f32]) -> Result<()> {
     let bytes = encode(values);
     let view = TensorView::new(Dtype::F32, shape.to_vec(), &bytes)?;
-    safetensors::tensor::serialize_to_file([("residual", view)], None, path)?;
+    safetensors::tensor::serialize_to_file([(name, view)], None, path)?;
     Ok(())
 }
 
