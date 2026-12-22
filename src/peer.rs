@@ -185,6 +185,9 @@ fn recipe(weights: &Path) -> Result<String> {
         hash.update(input.metadata()?.len().to_le_bytes());
         std::io::copy(&mut input, &mut hash)?;
     }
+    // The tile partition changes kernel selection (and FP16 rounding), so it
+    // is part of the recipe identity even though the executable is hashed too.
+    hash.update(format!("OXI_TILES={:?}", std::env::var_os("OXI_TILES")).as_bytes());
     Ok(format!("{:x}", hash.finalize()))
 }
 

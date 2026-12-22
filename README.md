@@ -6,10 +6,17 @@
 Режимы `serve` и `managed` используют один конвейер Rust. Из нейросетей
 только оригинальная Base (Latent) выполняется в PyTorch.
 
-Для ускоренной сборки на CMP 50HX см. [эксперимент с CubeK](#ускорение-на-turing).
-Для серверной сборки используйте `--features cuda,http` или `--features http`
-на CPU. Флаг `tuned` оставьте для экспериментов: повторный автоподбор ядер
-при старте может изменить значения FP16 и сдвинуть русло реки на том же сиде.
+Для серверной сборки CUDA используйте `--features cuda,http,tuned`:
+`tuned` включает `burn/autotune` и `burn/fusion`, а `cubek-matmul` заменён
+вендоренной копией с [патчем плиток](experiments/plane.patch). При заданной
+переменной `OXI_TILES=4,8,2` (на Turing подбирает MMA-ядра, отклоняемые
+штатным автоподбором по размеру разделяемой памяти) декодер в FP16 идёт
+около 2–4 мс на окно в eager-замере на устройстве вместо ~43 мс у штатного
+пути; без переменной патч
+бездействует. Oxidation задаёт `OXI_TILES=4,8,2` сама и включает значение
+в ключ дискового кэша; для standalone запусков экспортируйте её вручную.
+Подробности и замеры — в [ускорении на Turing](#ускорение-на-turing).
+Для CPU достаточно `--features http`.
 
 ## Запуск на этом хосте
 
@@ -21,14 +28,15 @@ RAYON_NUM_THREADS=4 target/cpu/release/oxi-runner \
   --weights "$ref/proposed.safetensors" decode --output /tmp/opencode/residual.safetensors \
   "$ref/mountains.safetensors" "$ref/coast.safetensors"
 
-cargo build --locked --release --features cuda,http
+cargo build --locked --release --features cuda,http,tuned
+export OXI_TILES=4,8,2
 export CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 0 --query-gpu=uuid --format=csv,noheader)"
 target/release/oxi-runner --device cuda --dtype fp16 --weights "$ref/proposed.safetensors" \
   bench --warmup 10 --runs 50 "$ref/mountains.safetensors" "$ref/coast.safetensors"
 ```
 
 CPU — Burn Flex. Флаг `cuda` включает CubeCL CUDA, `tuned` дополнительно
-включает `burn/autotune`. `http` независим от CUDA. Сборка проверена на
+включает `burn/autotune` и `burn/fusion`. `http` независим от CUDA. Сборка проверена на
 Rust 1.100.1, Linux x86-64. Сохраните `Cargo.lock`: `llvm-sys` 231.0.2
 совместим с `pliron-llvm` 0.19.0, а с 231.0.6 не собираются импорты
 инициализации LLVM. Первичная сборка CUDA скачивает LLVM через Tracel.
@@ -136,9 +144,11 @@ curl -fsS -D - -o /tmp/opencode/tile.bin \
 `bash tools/install_oxi_runner.sh /путь/к/oxi-runner/target/release/oxi-runner /путь/к/proposed.safetensors`.
 Для CPU достаточно `cargo build --locked --release --features http`.
 Сервер запускает `managed` из каталога `terrain-diffusion`, передаёт сид,
-устройство, настройки и команду Python. Готовность подтверждается портом
-после реального прогрева. При изменении бинарника или весов меняется ключ
-дискового кэша. Для проверки используйте новое сохранение.
+устройство, настройки и команду Python, а также `OXI_TILES=4,8,2`
+(переопределяется одноимённой переменной окружения). Готовность
+подтверждается портом после реального прогрева. При изменении бинарника,
+весов или `OXI_TILES` меняется ключ дискового кэша. Для проверки
+используйте новое сохранение.
 
 [Конвейер](src/pipeline/mod.rs) строит поля в абсолютных координатах.
 В Rust перенесены PCG и преобразование Марсальи, тектоника и синтетический
@@ -230,7 +240,12 @@ python3 tools/test_http.py --dtype fp16 --tectonic-bpp 2.727272727272727 --plain
 `OXI_TILES` задаёт `stage_size_m,partition_shape_n,partition_shape_k[,rows_per_plane]`
 в единицах плиток, N ограничен числом выходных каналов. Автоподбор Burn
 по-прежнему выбирает реализацию ядра. При `4,8,2` стали доступны MMA/CMMA.
-`burn/fusion` объединяет поэлементные операции. `bench --graph` записывает
+`burn/fusion` объединяет поэлементные операции. Эта схема теперь основная
+для серверной сборки (`--features cuda,http,tuned`): пропатченный
+`cubek-matmul` вендорен в `experiments/cubek-matmul` и подключён через
+`[patch.crates-io]`, без `OXI_TILES` он ведёт себя как штатный. Oxidation
+задаёт `OXI_TILES=4,8,2` при запуске и включает её в ключ кэша.
+`bench --graph` записывает
 граф один раз и повторяет его на фиксированных буферах. При отказе аппаратного
 захвата замер завершается ошибкой. В `decode`, `coarse` и `serve` графов нет.
 
