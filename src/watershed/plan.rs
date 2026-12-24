@@ -6,8 +6,8 @@ use super::{
     PATCH_PX, PLAN_ORIGIN, PLAN_SPAN, Rng, SIDE, STENCIL_PAD, STRIDE, Settings, Unsuitable,
     binary_dilation_box,
     coast::{
-        CoarseTile, climate_on_land, connected_ocean, discover, land_key, latent_terrain,
-        tile_key, tile_start, work_counts,
+        CoarseTile, climate_on_land, connected_ocean, continent_cell, discover, land_key,
+        latent_terrain, tile_key, tile_start, work_counts,
     },
     corridor::{Channel, refine_route},
     decoded::{DecodedTileCache, TerrainSource, WatershedDomain, survey_lake},
@@ -902,10 +902,13 @@ impl WatershedEngine {
         }
     }
 
-    fn coarse_tile<B: Base>(&mut self, world: &mut World<B>, key: (i32, i32)) -> Result<CoarseTile> {
-        if let Some(hit) = self.coarse_cache.get(&key) {
-            return Ok(hit.clone());
-        }
+    // Beach checks sample adjacent cells; borrow the cached planes for point reads.
+    fn coarse_tile<B: Base>(&mut self, world: &mut World<B>, key: (i32, i32)) -> Result<&CoarseTile> {
+        self.coarse_cache
+            .try_get_or_insert(key, || Self::load_coarse_tile(world, key))
+    }
+
+    fn load_coarse_tile<B: Base>(world: &mut World<B>, key: (i32, i32)) -> Result<CoarseTile> {
         let (sx, sz) = tile_start(key);
         let side = SIDE as usize;
         let grid = world.coarse_field(Rect {
@@ -927,13 +930,11 @@ impl WatershedEngine {
                 .all(|v| v.is_finite()),
             "non-finite continental terrain or climate"
         );
-        let tile = CoarseTile {
+        Ok(CoarseTile {
             field,
             temperature,
             rain,
-        };
-        self.coarse_cache.put(key, tile.clone());
-        Ok(tile)
+        })
     }
 
     fn lookup_cached_plan<B: Base>(
@@ -1021,15 +1022,8 @@ impl WatershedEngine {
         }
 
         let t_clim = Instant::now();
-        let (_temp, coarse_rain) = {
-            let mut cache_clone = HashMap::new();
-            let res = climate_on_land(coast, &land, fsize, |k| {
-                let tile = self.coarse_tile(world, k)?;
-                cache_clone.insert(k, tile.clone());
-                Ok(tile)
-            })?;
-            res
-        };
+        let (_temp, coarse_rain) =
+            climate_on_land(coast, &land, fsize, |k| self.coarse_tile(world, k).cloned())?;
         water_log.climate_land += t_clim.elapsed();
 
         let land_px = land.iter().filter(|&&b| b).count();
@@ -1298,7 +1292,8 @@ impl WatershedEngine {
         progress.phase("tracing coastline", "", world);
 
         let t_coast = Instant::now();
-        let mut coast = discover(|k| self.coarse_tile(world, k), key, anchor)?;
+        let vmpb = self.settings.vertical_mpb as f32;
+        let mut coast = discover(|k| self.coarse_tile(world, k).cloned(), key, anchor, vmpb)?;
         water_log.coast_discover += t_coast.elapsed();
         let mut cells = Vec::new();
         for x in 0..coast.size {
@@ -1422,7 +1417,7 @@ impl WatershedEngine {
         self.reset_for_seed(seed);
         let halo = 3 * COARSE_PX + (322.0 / self.settings.blocks_per_pixel).ceil() as i32 + 1;
         let mut found: HashMap<(i32, i32), Arc<ContinentPlan>> = HashMap::new();
-        let side_u = SIDE as usize;
+        let vmpb = self.settings.vertical_mpb as f32;
         for cell in bounds.nearby(halo).tile_keys(COARSE_PX) {
             if self
                 .owners
@@ -1431,12 +1426,12 @@ impl WatershedEngine {
             {
                 continue;
             }
-            let key = tile_key(cell.0, cell.1);
-            let (sx, sz) = tile_start(key);
-            let lx = (cell.0 - sx) as usize;
-            let lz = (cell.1 - sz) as usize;
-            let tile = self.coarse_tile(world, key)?;
-            if tile.field[lx * side_u + lz] >= 0.0 {
+            if continent_cell(cell.0, cell.1, vmpb, |x, z| {
+                let key = tile_key(x, z);
+                let (sx, sz) = tile_start(key);
+                let tile = self.coarse_tile(world, key)?;
+                Ok(tile.field[((x - sx) * SIDE + z - sz) as usize])
+            })? {
                 let (owner, plan) = self.component(world, seed, cell, &found, water_log)?;
                 found.insert(owner, plan);
             }

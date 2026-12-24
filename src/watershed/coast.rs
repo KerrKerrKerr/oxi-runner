@@ -6,11 +6,37 @@ use super::{
 };
 use anyhow::{Result, bail, ensure};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const MAX_SIDE: usize = 10_240;
 pub const MAX_COARSE_TILES: usize = 1024;
 pub const BASE: [i32; 2] = [PLAN_ORIGIN[0] / COARSE_PX, PLAN_ORIGIN[1] / COARSE_PX]; // [4, 12]
+
+// Only coastal connectivity uses this datum. Keep low inland plains and valleys
+// connected, even if an entire island is below the river source threshold.
+const BEACH_HEIGHT: f32 = 24.0;
+
+/// Coarse elevation is signed sqrt(metres), unlike the latent survey in blocks.
+pub fn continent_cell(
+    x: i32,
+    z: i32,
+    vertical_mpb: f32,
+    mut sample: impl FnMut(i32, i32) -> Result<f32>,
+) -> Result<bool> {
+    let s = sample(x, z)?;
+    if s < 0.0 {
+        return Ok(false);
+    }
+    if s * s >= BEACH_HEIGHT * vertical_mpb {
+        return Ok(true);
+    }
+    for (dx, dz) in super::OFFSETS_8 {
+        if sample(x + dx, z + dz)? < 0.0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 pub fn tile_key(x: i32, z: i32) -> (i32, i32) {
     ((x - BASE[0]).div_euclid(SIDE), (z - BASE[1]).div_euclid(SIDE))
@@ -88,18 +114,19 @@ where
 }
 
 /// Load perimeter coarse tiles, trace outer coast, fill polygon by scanline parity,
-/// and flood-fill the connected dry component from `anchor` inside `domain`.
+/// and flood-fill the connected continent core from `anchor` inside `domain`.
 pub fn discover<R>(
     mut read_coarse: R,
     domain: (i32, i32),
     anchor: (i32, i32),
+    vertical_mpb: f32,
 ) -> Result<Coast>
 where
     R: FnMut((i32, i32)) -> Result<CoarseTile>,
 {
     let mut cache: HashMap<(i32, i32), CoarseTile> = HashMap::new();
     let side_u = SIDE as usize;
-    let mut get_land = |x: i32, z: i32| -> Result<bool> {
+    let mut sample = |x: i32, z: i32| -> Result<f32> {
         let key = tile_key(x, z);
         if !cache.contains_key(&key) {
             ensure!(
@@ -111,12 +138,13 @@ where
         let tile = &cache[&key];
         let lx = (x - BASE[0]).rem_euclid(SIDE) as usize;
         let lz = (z - BASE[1]).rem_euclid(SIDE) as usize;
-        Ok(tile.field[lx * side_u + lz] >= 0.0)
+        Ok(tile.field[lx * side_u + lz])
     };
+    let mut get_land = |x, z| continent_cell(x, z, vertical_mpb, &mut sample);
 
     let (ds_x, ds_z) = tile_start(domain);
     let start = (ds_x + anchor.0, ds_z + anchor.1);
-    ensure!(get_land(start.0, start.1)?, "coast anchor is underwater");
+    ensure!(get_land(start.0, start.1)?, "anchor outside continent core");
 
     let mut outline = outer_coast(start, &mut get_land)?;
     let (mut min_x, mut max_x, mut min_z, mut max_z) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
@@ -201,11 +229,53 @@ pub fn connected_ocean(field: &[f32], h: usize, w: usize) -> Vec<bool> {
     binary_propagation_faces(&edge, &submerged, h, w)
 }
 
-/// Select the 4-connected latent land component (`field >= 0`) with maximum overlap
-/// against the coarse owned land mask.
+/// Label cores before restoring the real beach. A simultaneous four-way flood
+/// gives each dry shore pixel to one core without joining cores through it.
+/// Row-major seed order breaks ties identically across overlapping surveys.
+fn shore_labels(field: &[f32], size: usize) -> (Vec<u32>, u32) {
+    // Unknown pixels cannot establish an inland connection. The survey fills
+    // the remaining halo around the chosen land and relabels after each batch.
+    let water: Vec<_> = field.iter().map(|&h| h.is_nan() || h < 0.0).collect();
+    let near_water = binary_dilation_box(&water, size, size, CELL as usize);
+    let core: Vec<_> = field
+        .iter()
+        .zip(near_water)
+        .map(|(&h, coastal)| h >= BEACH_HEIGHT || (h >= 0.0 && !coastal))
+        .collect();
+    let (mut labels, count) = label_components_4(&core, size, size);
+    let mut queue = VecDeque::new();
+    let expand = |p: usize, labels: &mut [u32], queue: &mut VecDeque<usize>| {
+        let x = p / size;
+        let z = p % size;
+        for q in [
+            (x > 0).then(|| p - size),
+            (x + 1 < size).then(|| p + size),
+            (z > 0).then(|| p - 1),
+            (z + 1 < size).then(|| p + 1),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if labels[q] == 0 && field[q] >= 0.0 {
+                labels[q] = labels[p];
+                queue.push_back(q);
+            }
+        }
+    };
+    for (p, &seed) in core.iter().enumerate() {
+        if seed {
+            expand(p, &mut labels, &mut queue);
+        }
+    }
+    while let Some(p) = queue.pop_front() {
+        expand(p, &mut labels, &mut queue);
+    }
+    (labels, count)
+}
+
+/// Select the restored latent component with maximum coarse overlap.
 pub fn connected_land(field: &[f32], fsize: usize, coarse: &[bool], csize: usize) -> Vec<bool> {
-    let dry: Vec<bool> = field.iter().map(|&v| v >= 0.0).collect();
-    let (labels, count) = label_components_4(&dry, fsize, fsize);
+    let (labels, count) = shore_labels(field, fsize);
     if count == 0 {
         return vec![false; fsize * fsize];
     }
@@ -239,7 +309,7 @@ pub fn connected_land(field: &[f32], fsize: usize, coarse: &[bool], csize: usize
 }
 
 /// Survey latent elevation over the coarse polygon + halo, extending dynamically if
-/// refined land touches within 16 cells of the survey border.
+/// refined land comes within one coarse cell of the survey border.
 pub fn latent_terrain<R>(
     coast: &mut Coast,
     vertical_mpb: f32,
@@ -317,7 +387,7 @@ where
         keys.extend(pending.drain());
         land = connected_land(&field, fsize, &coast.land, coast.size);
 
-        let near_edge = (0..16).any(|r| {
+        let near_edge = (0..cell).any(|r| {
             (0..fsize).any(|c| {
                 land[r * fsize + c]
                     || land[(fsize - 1 - r) * fsize + c]
@@ -345,7 +415,7 @@ where
             fsize = new_fsize;
         }
 
-        let dilated_land = binary_dilation_box(&land, fsize, fsize, 16);
+        let dilated_land = binary_dilation_box(&land, fsize, fsize, cell);
         for i in 0..fsize {
             let row = i * fsize;
             for j in 0..fsize {
@@ -556,8 +626,11 @@ mod tests {
         };
         let key = tile_key(11, 21);
         let (sx, sz) = tile_start(key);
-        let coast = discover(read, key, (11 - sx, 21 - sz)).unwrap();
+        let coast = discover(read, key, (11 - sx, 21 - sz), 5.5).unwrap();
         let owned_count = coast.land.iter().filter(|&&b| b).count();
         assert_eq!(owned_count, 9); // only the 3x3 main island
     }
 }
+
+#[cfg(test)]
+include!("coast_test.rs");

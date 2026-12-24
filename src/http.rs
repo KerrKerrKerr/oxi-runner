@@ -1114,7 +1114,7 @@ pub fn managed(
         let recipe_hash = weights_recipe(decoder_path, coarse_path, base_path)?;
         let planner_fingerprint = format!(
             "{:x}",
-            Sha256::digest(b"rust-watershed-continental-v2-plan-v1")
+            Sha256::digest(b"rust-watershed-continental-v2-plan-v2")
         );
         Some(TileCache::new(CacheSpec {
             root: PathBuf::from(cache_root),
