@@ -19,6 +19,13 @@ p.add_argument("--device", default="cuda")
 p.add_argument("--dtype", choices=["fp16", "fp32"], default="fp32")
 p.add_argument("--tectonic-bpp", type=float)
 p.add_argument("--plains-bias", type=int, default=0)
+p.add_argument(
+    "--base-weights",
+    type=Path,
+    default=root.parent / "oxi-base/exports/64L2.safetensors",
+    help="Burn Base SafeTensors checkpoint",
+)
+p.add_argument("--latent-batch", type=int)
 p.add_argument("--restart", action="store_true", help="compare two cold processes")
 opts = p.parse_args()
 
@@ -57,11 +64,14 @@ def server():
         "serve",
         "--port",
         "0",
-        "--launcher",
-        opts.experiment / "run",
         "--plains-bias",
         str(opts.plains_bias),
         *(["--tectonic-bpp", str(opts.tectonic_bpp)] if opts.tectonic_bpp else []),
+        "--base-weights",
+        opts.base_weights,
+        "--coarse-weights",
+        opts.experiment / "model-30m/coarse_model/diffusion_pytorch_model.safetensors",
+        *(["--latent-batch", str(opts.latent_batch)] if opts.latent_batch else []),
     ]
     proc = subprocess.Popen(
         cmd, start_new_session=True, stderr=subprocess.PIPE, text=True
@@ -82,6 +92,8 @@ def server():
 
 with server() as port:
     assert get("/health") == {"status": "ok"}
+    domains = get("/map/domains?bpp=2.727272727272727&vmpb=5.5")
+    assert domains["planner"] == "none" and domains["domains"] == [], domains
     assert "error" in get("/terrain?i1=1", 400)
     url = "/terrain?i1=-12&j1=4&i2=7&j2=35"
     first = get(url)

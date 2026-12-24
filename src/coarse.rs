@@ -1,11 +1,16 @@
 //! Original Terrain Diffusion 30 m Coarse EDM U-Net and its 20-step sampler.
 //! The checkpoint's `16x16` keys name the training resolution. WorldPipeline
 //! actually runs this fully convolutional network on 64x64 windows.
-use crate::{Stage, file};
-use anyhow::{Context, Result, ensure};
-use burn::tensor::{
-    Device, FloatDType, Tensor, TensorData, activation::silu, module::conv2d, ops::ConvOptions,
+use crate::{
+    Stage,
+    edm::{
+        Conv, CpuNhwc, cat_channels, load_conv_split_in, mp_silu, mp_sum_03, normalize_channels,
+        normalize_mp_weight,
+    },
+    file,
 };
+use anyhow::{Context, Result, ensure};
+use burn::tensor::{Device, FloatDType, Tensor, TensorData};
 use safetensors::SafeTensors;
 use std::path::Path;
 
@@ -14,6 +19,7 @@ pub const NOISE_LEN: usize = 6 * SIDE * SIDE;
 pub const CONDITION_LEN: usize = 5 * SIDE * SIDE;
 pub const STEPS: usize = 20;
 const WIDTH: usize = 128;
+const BLOCKS: usize = 7;
 const DATA: f32 = 0.5;
 
 /// Karras schedule (rho=7), followed by an exact zero for the final Euler step.
@@ -34,10 +40,6 @@ fn sigmas() -> [f32; STEPS + 1] {
     })
 }
 
-fn mp_silu<const D: usize>(x: Tensor<D>) -> Tensor<D> {
-    silu(x) / 0.596
-}
-
 struct Weights<'a> {
     file: SafeTensors<'a>,
     device: Device,
@@ -49,24 +51,13 @@ impl Weights<'_> {
         Ok(file::floats(&self.file, key, &[])?[0])
     }
 
-    // MPConv normalizes the entire weight tensor, not individual filters.
-    // In eval mode we can fold normalization, fan-in and gains once at load.
     fn normalized(&self, key: &str, shape: &[usize], gain: f32) -> Result<Vec<f32>> {
-        let mut values = file::floats(&self.file, key, shape)?;
-        let rms = (values.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / values.len() as f64)
-            .sqrt() as f32;
-        let scale = gain / ((values.len() / shape[0]) as f32).sqrt();
-        for x in &mut values {
-            *x = *x / (rms + 1e-4) * scale;
-        }
-        Ok(values)
+        normalize_mp_weight(&self.file, key, shape, gain)
     }
 
-    fn conv(&self, key: &str, shape: [usize; 4], gain: f32) -> Result<Conv> {
-        let data = self.normalized(&format!("{key}.weight"), &shape, gain)?;
-        Ok(Conv(
-            Tensor::<4>::from_data(TensorData::new(data, shape), &self.device).cast(self.dtype),
-        ))
+    fn conv(&self, key: &str, cout: usize, cin: usize, k: usize, gain: f32) -> Result<Conv> {
+        let data = self.normalized(&format!("{key}.weight"), &[cout, cin, k, k], gain)?;
+        Ok(Conv::from_oihw(data, cout, cin, k, &self.device, self.dtype))
     }
 
     // Small conditioning matrices run together in FP32 on Flex. This avoids
@@ -86,53 +77,119 @@ impl Weights<'_> {
     }
 
     fn block(&self, key: &str, skip: bool) -> Result<Block> {
-        let cin = if skip { 256 } else { WIDTH };
         let gain = self.scalar(&format!("{key}.emb_gain"))?;
-        Ok(Block {
-            a: self.conv(&format!("{key}.conv_res0"), [WIDTH, cin, 3, 3], 1.)?,
-            b: self.conv(&format!("{key}.conv_res1"), [WIDTH, WIDTH, 3, 3], 1.)?,
-            embedding: self.linear(&format!("{key}.emb_linear"), WIDTH, gain)?,
-            skip: skip
-                .then(|| self.conv(&format!("{key}.conv_skip"), [WIDTH, cin, 1, 1], 1.))
-                .transpose()?,
-        })
-    }
-}
-
-struct Conv(Tensor<4>);
-
-impl Conv {
-    fn apply(&self, x: Tensor<4>) -> Tensor<4> {
-        let pad = self.0.dims()[2] / 2;
-        conv2d(
-            x,
-            self.0.clone(),
-            None,
-            ConvOptions::new([1; 2], [pad; 2], [1; 2], 1),
-        )
+        let embedding = self.linear(&format!("{key}.emb_linear"), WIDTH, gain)?;
+        let b = self.conv(&format!("{key}.conv_res1"), WIDTH, WIDTH, 3, 1.)?;
+        if skip {
+            let (a, a_s) = load_conv_split_in(
+                &self.file,
+                &format!("{key}.conv_res0"),
+                WIDTH,
+                WIDTH,
+                WIDTH,
+                3,
+                1.,
+                1.,
+                &self.device,
+                self.dtype,
+            )?;
+            let (sk, sk_s) = load_conv_split_in(
+                &self.file,
+                &format!("{key}.conv_skip"),
+                WIDTH,
+                WIDTH,
+                WIDTH,
+                1,
+                1.,
+                1.,
+                &self.device,
+                self.dtype,
+            )?;
+            Ok(Block {
+                a,
+                a_skip: Some(a_s),
+                b,
+                embedding,
+                skip: Some((sk, sk_s)),
+            })
+        } else {
+            Ok(Block {
+                a: self.conv(&format!("{key}.conv_res0"), WIDTH, WIDTH, 3, 1.)?,
+                a_skip: None,
+                b,
+                embedding,
+                skip: None,
+            })
+        }
     }
 }
 
 struct Block {
     a: Conv,
+    a_skip: Option<Conv>,
     b: Conv,
     embedding: Tensor<2>,
-    skip: Option<Conv>,
+    skip: Option<(Conv, Conv)>,
 }
 
 impl Block {
-    fn apply(&self, mut x: Tensor<4>, scale: Tensor<4>, encoder: bool) -> Tensor<4> {
+    fn apply_gpu(
+        &self,
+        mut x: Tensor<4>,
+        skip_t: Option<Tensor<4>>,
+        scale: Tensor<4>,
+        encoder: bool,
+    ) -> Tensor<4> {
         if encoder {
-            let rms = x.clone().cast(FloatDType::F32).square().mean_dim(1).sqrt();
-            let dtype = x.dtype();
-            x = x / (rms + 1e-4).cast(dtype);
+            x = normalize_channels(x, true);
         }
-        let y = self.a.apply(mp_silu(x.clone()));
-        let y = self.b.apply(mp_silu(y * scale));
-        if let Some(projection) = &self.skip {
-            x = projection.apply(x);
+        let (y0, x_branch) = if let (Some(a_s), Some((sk_x, sk_s))) = (&self.a_skip, &self.skip) {
+            let s = skip_t.expect("coarse decoder skip");
+            let y0 = self.a.apply_gpu(mp_silu(x.clone())) + a_s.apply_gpu(mp_silu(s.clone()));
+            let xp = sk_x.apply_gpu(x) + sk_s.apply_gpu(s);
+            (y0, xp)
+        } else {
+            let y0 = self.a.apply_gpu(mp_silu(x.clone()));
+            (y0, x)
+        };
+        let y = self.b.apply_gpu(mp_silu(y0 * scale));
+        mp_sum_03(x_branch, y).clamp(-256., 256.)
+    }
+
+    fn apply_cpu(
+        &self,
+        mut x: CpuNhwc,
+        skip_t: Option<CpuNhwc>,
+        scale_bc: &[f32],
+        encoder: bool,
+    ) -> Result<CpuNhwc> {
+        if encoder {
+            x.normalize_inplace();
         }
-        ((x * 0.7 + y * 0.3) / 0.58_f32.sqrt()).clamp(-256., 256.)
+        let (y_act, x_proj, x_proj_s) =
+            if let (Some(a_s), Some((sk_x, sk_s))) = (&self.a_skip, &self.skip) {
+                let s = skip_t.expect("coarse decoder skip");
+                let xa = x.mp_silu_scaled(1.0);
+                let sa = s.mp_silu_scaled(1.0);
+                let y0_x = self.a.apply_cpu(&xa)?;
+                let y0_s = a_s.apply_cpu(&sa)?;
+                let y_act = y0_x.add_film_silu(Some(&y0_s), scale_bc);
+                let xp = sk_x.apply_cpu(&x)?;
+                let xs = sk_s.apply_cpu(&s)?;
+                (y_act, xp, Some(xs))
+            } else {
+                let xa = x.mp_silu_scaled(1.0);
+                let y0 = self.a.apply_cpu(&xa)?;
+                let y_act = y0.add_film_silu(None, scale_bc);
+                (y_act, x, None)
+            };
+        let y = self.b.apply_cpu(&y_act)?;
+        Ok(CpuNhwc::mp_sum_03_fused(
+            &x_proj,
+            x_proj_s.as_ref(),
+            &y,
+            true,
+        ))
     }
 }
 
@@ -145,9 +202,12 @@ struct Fourier {
 pub struct Coarse {
     device: Device,
     dtype: FloatDType,
-    noise_embedding: Tensor<2>,
+    noise_embedding: Tensor<2>, // [STEPS, WIDTH] on Flex FP32
     conditions: Vec<Fourier>,
-    stem: Conv,
+    /// `enc.16x16_conv` split into sample (6 ch) + constant condition/ones (6 ch)
+    /// so the constant branch runs once instead of 20 times per window.
+    stem_x: Conv,
+    stem_cond: Conv,
     blocks: Vec<Block>,
     out: Conv,
 }
@@ -156,7 +216,9 @@ pub struct Coarse {
 pub struct Inputs {
     noise: Tensor<4>,
     condition: Tensor<4>,
-    scales: Vec<Vec<Tensor<4>>>,
+    /// Packed `[STEPS * BLOCKS * batch * WIDTH]` FiLM scale vectors.
+    scales: Tensor<1>,
+    batch: usize,
 }
 
 impl Coarse {
@@ -203,93 +265,253 @@ impl Coarse {
         .enumerate()
         .map(|(i, name)| w.block(name, i >= 4))
         .collect::<Result<_>>()?;
+        let (stem_x, stem_cond) = load_conv_split_in(
+            &w.file,
+            "enc.16x16_conv",
+            WIDTH,
+            6,
+            6,
+            3,
+            1.,
+            1.,
+            &device,
+            dtype,
+        )?;
         Ok(Self {
             device,
             dtype,
             noise_embedding,
             conditions,
-            stem: w.conv("enc.16x16_conv", [WIDTH, 12, 3, 3], 1.)?,
+            stem_x,
+            stem_cond,
             blocks,
-            out: w.conv("out_conv", [6, WIDTH, 3, 3], w.scalar("out_gain")?)?,
+            out: w.conv("out_conv", 6, WIDTH, 3, w.scalar("out_gain")?)?,
         })
     }
 
-    fn scales(&self, labels: [f32; 5]) -> Result<Vec<Vec<Tensor<4>>>> {
-        let mut emb = self.noise_embedding.clone();
-        for (f, label) in self.conditions.iter().zip(labels) {
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        self.device.sync().context("Burn synchronization failed")
+    }
+
+    fn scales_batch(&self, labels: &[[f32; 5]]) -> Result<Tensor<1>> {
+        let b = labels.len();
+        ensure!(b > 0, "empty Coarse batch");
+        // Compute [b, WIDTH] conditioning embedding once across all 20 diffusion steps.
+        let mut cond_emb = Tensor::<2>::zeros([b, WIDTH], &Device::flex());
+        for (i, f) in self.conditions.iter().enumerate() {
+            let col: Vec<f32> = labels.iter().map(|row| row[i]).collect();
+            let lv = Tensor::<2>::from_data(TensorData::new(col, [b, 1]), &Device::flex());
             let features =
-                (f.frequencies.clone() * label + f.phases.clone()).cos() * std::f32::consts::SQRT_2;
-            emb = emb + features.matmul(f.linear.clone()) * 0.2;
+                (lv * f.frequencies.clone() + f.phases.clone()).cos() * std::f32::consts::SQRT_2;
+            cond_emb = cond_emb + features.matmul(f.linear.clone()) * 0.2;
         }
-        let emb = mp_silu(emb / 1.2_f32.sqrt());
-        let mut scales = Vec::new();
+        // Expand to [STEPS * b, WIDTH] so all steps x blocks project in 7 batched matmuls.
+        let noise_exp = self
+            .noise_embedding
+            .clone()
+            .reshape([STEPS, 1, WIDTH])
+            .expand([STEPS, b, WIDTH])
+            .reshape([STEPS * b, WIDTH]);
+        let cond_exp = cond_emb
+            .reshape([1, b, WIDTH])
+            .expand([STEPS, b, WIDTH])
+            .reshape([STEPS * b, WIDTH]);
+        let emb = mp_silu((noise_exp + cond_exp) / 1.2_f32.sqrt()); // [STEPS * b, WIDTH]
+
+        let mut by_block = Vec::with_capacity(BLOCKS);
         for block in &self.blocks {
             let c = emb.clone().matmul(block.embedding.clone()) + 1.;
             let c = c.clone() / (c.square().mean_dim(1) + 1e-8).sqrt();
-            scales.push(c);
+            by_block.push(c.try_into_vec_as::<f32>()?);
         }
-        let data = Tensor::cat(scales, 1).try_into_vec_as::<f32>()?;
+        // Pack as [step][block][b * WIDTH] for contiguous per-(step, block) slices.
+        let step_stride = b * WIDTH;
+        let mut packed = Vec::with_capacity(STEPS * BLOCKS * step_stride);
+        for step in 0..STEPS {
+            for blk in &by_block {
+                packed.extend_from_slice(&blk[step * step_stride..(step + 1) * step_stride]);
+            }
+        }
         ensure!(
-            data.iter().all(|v| v.is_finite()),
+            packed.iter().all(|v| v.is_finite()),
             "invalid Coarse embedding"
         );
-        Ok(data
-            .chunks_exact(WIDTH * self.blocks.len())
-            .map(|step| {
-                step.as_chunks::<WIDTH>()
-                    .0
-                    .iter()
-                    .map(|row| {
-                        Tensor::<4>::from_data(
-                            TensorData::new(row.to_vec(), [1, WIDTH, 1, 1]),
-                            &self.device,
-                        )
-                        .cast(self.dtype)
-                    })
-                    .collect()
-            })
-            .collect())
+        Ok(Tensor::<1>::from_data(
+            TensorData::new(packed, [STEPS * BLOCKS * step_stride]),
+            &self.device,
+        )
+        .cast(self.dtype))
     }
 
     /// Standard Gaussian noise, already conditioned map and five log-SNR labels.
     pub fn upload(&self, noise: Vec<f32>, condition: Vec<f32>, labels: [f32; 5]) -> Result<Inputs> {
+        self.upload_batch(noise, condition, &[labels])
+    }
+
+    /// Batched Coarse upload (`B >= 1` windows).
+    pub fn upload_batch(
+        &self,
+        noise: Vec<f32>,
+        condition: Vec<f32>,
+        labels: &[[f32; 5]],
+    ) -> Result<Inputs> {
+        let b = labels.len();
         ensure!(
-            noise.len() == NOISE_LEN && condition.len() == CONDITION_LEN,
-            "bad Coarse window"
+            b > 0 && noise.len() == b * NOISE_LEN && condition.len() == b * CONDITION_LEN,
+            "bad Coarse batch"
         );
         ensure!(
             noise
                 .iter()
                 .chain(&condition)
-                .chain(&labels)
+                .chain(labels.iter().flatten())
                 .all(|v| v.is_finite()),
             "non-finite Coarse input"
         );
         Ok(Inputs {
-            noise: Tensor::from_data(TensorData::new(noise, [1, 6, SIDE, SIDE]), &self.device),
+            noise: Tensor::from_data(TensorData::new(noise, [b, 6, SIDE, SIDE]), &self.device),
             condition: Tensor::<4>::from_data(
-                TensorData::new(condition, [1, 5, SIDE, SIDE]),
+                TensorData::new(condition, [b, 5, SIDE, SIDE]),
                 &self.device,
             )
             .cast(self.dtype),
-            scales: self.scales(labels)?,
+            scales: self.scales_batch(labels)?,
+            batch: b,
         })
     }
 
-    fn predict(&self, x: Tensor<4>, scales: Vec<Tensor<4>>) -> Tensor<4> {
-        let mut x = self.stem.apply(x);
+    fn predict_gpu(
+        &self,
+        scaled_nhwc: Tensor<4>,
+        fixed_feat: &Tensor<4>,
+        step_scales: &Tensor<1>,
+        step: usize,
+        b: usize,
+    ) -> Tensor<4> {
+        let mut x = self.stem_x.apply_gpu(scaled_nhwc.permute([0, 3, 1, 2])) + fixed_feat.clone();
         let mut skips = vec![x.clone()];
-        for (i, (block, scale)) in self.blocks.iter().zip(scales).enumerate() {
-            // mp_concat at equal widths and balance 0.5 has unit factors.
-            if block.skip.is_some() {
-                x = Tensor::cat(vec![x, skips.pop().unwrap()], 1);
-            }
-            x = block.apply(x, scale, i < 2);
+        let blk_len = b * WIDTH;
+        let step_base = step * BLOCKS * blk_len;
+        for (i, block) in self.blocks.iter().enumerate() {
+            let off = step_base + i * blk_len;
+            let scale = step_scales
+                .clone()
+                .slice([off..off + blk_len])
+                .reshape([b, 1, 1, WIDTH])
+                .permute([0, 3, 1, 2]);
+            let skip = block.skip.is_some().then(|| skips.pop().unwrap());
+            x = block.apply_gpu(x, skip, scale, i < 2);
             if i < 2 {
                 skips.push(x.clone());
             }
         }
-        self.out.apply(x).cast(FloatDType::F32)
+        // Return logical NHWC [b, 64, 64, 6] (zero-copy view of conv2d's NHWC output)
+        // so the DPM-Solver++ recurrence stays contiguous NHWC across all 20 steps.
+        self.out
+            .apply_gpu(x)
+            .permute([0, 2, 3, 1])
+            .cast(FloatDType::F32)
+    }
+
+    fn predict_cpu(
+        &self,
+        x0: &CpuNhwc,
+        fixed_feat: &CpuNhwc,
+        scales: &[f32],
+        step: usize,
+        b: usize,
+    ) -> Result<Vec<f32>> {
+        let mut x = self.stem_x.apply_cpu(x0)?;
+        x.add_inplace(fixed_feat);
+        let mut skips = vec![x.clone()];
+        let blk_len = b * WIDTH;
+        let step_base = step * BLOCKS * blk_len;
+        for (i, block) in self.blocks.iter().enumerate() {
+            let off = step_base + i * blk_len;
+            let skip = block.skip.is_some().then(|| skips.pop().unwrap());
+            x = block.apply_cpu(x, skip, &scales[off..off + blk_len], i < 2)?;
+            if i < 2 {
+                skips.push(x.clone());
+            }
+        }
+        Ok(self.out.apply_cpu(&x)?.to_nchw())
+    }
+
+    fn forward_cpu(&self, input: Inputs) -> Result<Tensor<4>> {
+        let b = input.batch;
+        let sigmas = sigmas();
+        let noise = input.noise.try_into_vec_as::<f32>()?;
+        let cond_nchw = input.condition.try_into_vec_as::<f32>()?;
+        let scales = input.scales.try_into_vec_as::<f32>()?;
+        let hw = SIDE * SIDE;
+
+        // Pre-pack condition + trailing 1.0 channel and run stem_cond ONCE across all 20 steps.
+        let cond_ones = CpuNhwc::from_nchw_with_ones(&cond_nchw, b, 5, SIDE, SIDE);
+        let fixed_feat = self.stem_cond.apply_cpu(&cond_ones)?;
+
+        let mut sample: Vec<f32> = noise.iter().map(|&v| v * sigmas[0]).collect();
+        let mut previous: Option<Vec<f32>> = None;
+        let mut x_nhwc = CpuNhwc {
+            data: vec![0.0_f32; b * hw * 6],
+            b,
+            h: SIDE,
+            w: SIDE,
+            c: 6,
+        };
+
+        for i in 0..STEPS {
+            let (s, next) = (sigmas[i], sigmas[i + 1]);
+            let denom = s * s + DATA * DATA;
+            let inv_sqrt_denom = denom.sqrt().recip();
+
+            for bi in 0..b {
+                let sb = bi * 6 * hw;
+                let db = bi * hw * 6;
+                for p in 0..hw {
+                    let dp = db + p * 6;
+                    for c in 0..6 {
+                        x_nhwc.data[dp + c] = sample[sb + c * hw + p] * inv_sqrt_denom;
+                    }
+                }
+            }
+            let output = self.predict_cpu(&x_nhwc, &fixed_feat, &scales, i, b)?;
+
+            let c_sample = DATA * DATA / denom;
+            let c_out = s * DATA / denom.sqrt();
+            let mut clean = vec![0.0_f32; sample.len()];
+            for k in 0..sample.len() {
+                clean[k] = sample[k] * c_sample + output[k] * c_out;
+            }
+            if next == 0. {
+                for v in &mut clean {
+                    *v /= DATA;
+                }
+                return Ok(Tensor::<4>::from_data(
+                    TensorData::new(clean, [b, 6, SIDE, SIDE]),
+                    &self.device,
+                ));
+            }
+            let h_step = s.ln() - next.ln();
+            let alpha = 1. - (-h_step).exp();
+            let ratio = next / s;
+            if let Some(prev) = &previous {
+                let h0 = sigmas[i - 1].ln() - s.ln();
+                let c_prev = (h_step / h0) * (0.5 * alpha);
+                for k in 0..sample.len() {
+                    sample[k] = sample[k] * ratio + clean[k] * alpha + (clean[k] - prev[k]) * c_prev;
+                }
+            } else {
+                for k in 0..sample.len() {
+                    sample[k] = sample[k] * ratio + clean[k] * alpha;
+                }
+            }
+            previous = Some(clean);
+        }
+        anyhow::bail!("incomplete Coarse schedule")
     }
 }
 
@@ -300,23 +522,33 @@ impl Stage for Coarse {
     /// DPM-Solver++ midpoint, with first-order startup and terminal zero.
     /// Keep the recurrent state in FP32 even with FP16 convolutions.
     fn forward(&self, input: Inputs) -> Result<Self::Output> {
+        let b = input.batch;
         ensure!(
-            input.noise.device() == self.device && input.condition.dtype() == self.stem.0.dtype(),
-            "Coarse device or precision mismatch"
+            input.noise.device() == self.device
+                && input.condition.dtype() == self.stem_x.dtype()
+                && input.noise.dims() == [b, 6, SIDE, SIDE],
+            "Coarse device, precision, or shape mismatch"
         );
+        if self.device == Device::flex() {
+            return self.forward_cpu(input);
+        }
         let sigmas = sigmas();
-        let mut sample = input.noise * sigmas[0];
+        let ones = Tensor::<4>::ones([b, 1, SIDE, SIDE], &self.device).cast(self.dtype);
+        let fixed_feat = self
+            .stem_cond
+            .apply_gpu(cat_channels(input.condition, ones, true));
+        // Keep the DPM-Solver++ recurrence in contiguous NHWC [b, 64, 64, 6]
+        // across all 20 steps so stem_x and out_conv need zero transposes or cats.
+        let mut sample = input.noise.permute([0, 2, 3, 1]) * sigmas[0];
         let mut previous: Option<Tensor<4>> = None;
-        let ones = Tensor::<4>::ones([1, 1, SIDE, SIDE], &self.device).cast(self.dtype);
-        let fixed = Tensor::cat(vec![input.condition, ones], 1);
-        for (i, scales) in input.scales.into_iter().enumerate() {
+        for i in 0..STEPS {
             let (s, next) = (sigmas[i], sigmas[i + 1]);
             let denom = s * s + DATA * DATA;
             let scaled = (sample.clone() * denom.sqrt().recip()).cast(self.dtype);
-            let output = self.predict(Tensor::cat(vec![scaled, fixed.clone()], 1), scales);
+            let output = self.predict_gpu(scaled, &fixed_feat, &input.scales, i, b);
             let clean = sample.clone() * (DATA * DATA / denom) + output * (s * DATA / denom.sqrt());
             if next == 0. {
-                return Ok(clean / DATA);
+                return Ok((clean / DATA).permute([0, 3, 1, 2]));
             }
             let h = s.ln() - next.ln();
             let alpha = 1. - (-h).exp();

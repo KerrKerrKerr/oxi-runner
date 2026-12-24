@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use burn::tensor::{Device, FloatDType};
 use clap::{Parser, Subcommand, ValueEnum};
-use oxi_runner::{Stage, coarse::Coarse, decoder::Decoder, file};
+use oxi_runner::{Stage, base::BaseModel, coarse::Coarse, decoder::Decoder, file};
 use safetensors::SafeTensors;
 use serde_json::json;
 use std::{path::PathBuf, time::Instant};
@@ -9,7 +9,7 @@ use std::{path::PathBuf, time::Instant};
 #[cfg(feature = "http")]
 mod http;
 #[cfg(feature = "http")]
-mod peer;
+mod tile_cache;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Backend {
@@ -39,11 +39,33 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Mode {
+    /// Run or benchmark a Base (Latent) EDMUnet2D checkpoint (64L2, 96L2, 192L3, ...).
+    Base {
+        input: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Replay a captured CUDA graph on the same fixed device buffers.
+        #[arg(long)]
+        graph: bool,
+        #[arg(long, default_value_t = 0)]
+        warmup: usize,
+        /// Additional timed, synchronized passes after the first pass.
+        #[arg(long, default_value_t = 0)]
+        runs: usize,
+    },
     /// Sample a normalized 6-channel Coarse window from the original weights.
     Coarse {
         input: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        /// Replay a captured CUDA graph on the same fixed device buffers.
+        #[arg(long)]
+        graph: bool,
+        #[arg(long, default_value_t = 0)]
+        warmup: usize,
+        /// Repeat a single-window input fixture B times to benchmark batched Coarse.
+        #[arg(long, default_value_t = 1)]
+        batch: usize,
         /// Additional timed, synchronized windows after the first pass.
         #[arg(long, default_value_t = 0)]
         runs: usize,
@@ -69,17 +91,12 @@ enum Mode {
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
     },
-    /// Terrain Diffusion compatible HTTP with a persistent Latent worker.
+    /// Standalone pure-Rust HTTP terrain server (Coarse + Base + Decoder).
     #[cfg(feature = "http")]
     Serve(http::Options),
-    /// Oxidation-owned worker with a private Base and watershed process.
+    /// Oxidation-owned pure-Rust HTTP server with optional pure-Rust watershed rivers.
     #[cfg(feature = "http")]
-    Managed {
-        #[arg(long)]
-        seed: u64,
-        #[arg(last = true, required = true)]
-        planner: Vec<std::ffi::OsString>,
-    },
+    Managed(http::ManagedOptions),
 }
 
 fn main() -> Result<()> {
@@ -107,11 +124,152 @@ fn main() -> Result<()> {
         Precision::Fp16 => FloatDType::F16,
     };
     let (paths, output, warmup, runs, graph) = match args.command {
+        Mode::Base {
+            input,
+            output,
+            graph,
+            warmup,
+            runs,
+        } => {
+            ensure!(
+                !graph || !matches!(args.device, Backend::Cpu),
+                "graph requires CUDA"
+            );
+            if let Some(out) = &output {
+                ensure!(
+                    out != &input && out != &args.weights,
+                    "refusing to overwrite inputs"
+                );
+            }
+            let model = BaseModel::load(&args.weights, device.clone(), dtype)?;
+            model.sync()?;
+            let init_ms = elapsed(started);
+            let bytes = std::fs::read(&input).with_context(|| input.display().to_string())?;
+            let data = SafeTensors::deserialize(&bytes)?;
+            let x_shape = data
+                .tensor("x")
+                .context("missing x")?
+                .shape()
+                .to_vec();
+            ensure!(
+                x_shape.len() == 4 && x_shape[0] > 0 && x_shape[1..] == [5, 64, 64],
+                "expected x [B,5,64,64], got {x_shape:?}"
+            );
+            let batch = x_shape[0];
+            let x = file::floats(&data, "x", &[batch, 5, 64, 64])?;
+            let cond = file::floats(&data, "condition", &[batch, 58])?;
+            let angle_view = data.tensor("angle").context("missing angle")?;
+            let angles = match angle_view.shape() {
+                [] | [1] => vec![file::floats(&data, "angle", angle_view.shape())?[0]; batch],
+                [b] if *b == batch => file::floats(&data, "angle", &[batch])?,
+                other => anyhow::bail!("angle: expected scalar, [1], or [{batch}], got {other:?}"),
+            };
+            let expected = if data.tensor("expected").is_ok() {
+                Some(file::floats(&data, "expected", &[batch, 5, 64, 64])?)
+            } else {
+                None
+            };
+            let inputs = model.upload_with_angles(x, &angles, cond)?;
+            model.sync()?;
+            let mut captured =
+                graph.then(|| burn::tensor::capture(&device, || model.forward(inputs.clone())));
+            if let Some(g) = &captured {
+                ensure!(g.is_hardware(), "CUDA graph capture failed");
+                g.output().as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            let mut pass = || -> Result<_> {
+                let start = Instant::now();
+                let y = if let Some(g) = &mut captured {
+                    // SAFETY: single thread and stream, fixed inputs, weights and graph
+                    // output alive through every sync. No reads until the final sync.
+                    unsafe { g.replay() }.as_ref().unwrap().clone()
+                } else {
+                    model.forward(inputs.clone())?
+                };
+                model.sync()?;
+                Ok((y, elapsed(start)))
+            };
+            let (mut y, first_ms) = pass()?;
+            for _ in 0..warmup {
+                drop(pass()?);
+            }
+            let mut times = Vec::with_capacity(runs);
+            for _ in 0..runs {
+                let (out, ms) = pass()?;
+                times.push(ms);
+                y = out;
+            }
+            let values = BaseModel::read(y)?;
+            if let Some(out) = output {
+                file::save_named(&out, "pred", &[batch, 5, 64, 64], &values)?;
+            }
+            let error = expected.map(|reference| {
+                let mut sum = 0.0_f64;
+                let mut max = 0.0_f64;
+                for (a, b) in reference.iter().zip(&values) {
+                    let d = (a - b).abs() as f64;
+                    sum += d;
+                    if d > max {
+                        max = d;
+                    }
+                }
+                json!({"mae": sum / values.len() as f64, "max": max})
+            });
+            let (p50, p95, per_win, win_s) = if runs > 0 {
+                let mut sorted = times.clone();
+                sorted.sort_by(f64::total_cmp);
+                let p50 = (sorted[(runs - 1) / 2] + sorted[runs / 2]) / 2.;
+                let p95 = sorted[(95 * runs).div_ceil(100) - 1];
+                (
+                    Some(p50),
+                    Some(p95),
+                    Some(p50 / batch as f64),
+                    Some(1000. * batch as f64 / p50),
+                )
+            } else {
+                (None, None, None, None)
+            };
+            let arch = model.arch();
+            println!(
+                "{}",
+                json!({
+                    "backend": "burn",
+                    "device": format!("{:?}", args.device),
+                    "dtype": format!("{:?}", args.dtype).to_lowercase(),
+                    "graph": graph,
+                    "arch": {
+                        "model_channels": arch.model_channels,
+                        "level_channels": arch.level_channels,
+                        "layers_per_block": arch.layers_per_block,
+                        "total_blocks": arch.total_blocks,
+                    },
+                    "batch": batch,
+                    "warmup": warmup,
+                    "init_ms": init_ms,
+                    "first_ms": first_ms,
+                    "times_ms": times,
+                    "p50_ms": p50,
+                    "p95_ms": p95,
+                    "per_win_ms": per_win,
+                    "windows_per_s": win_s,
+                    "error": error,
+                })
+            );
+            return Ok(());
+        }
         Mode::Coarse {
             input,
             output,
+            graph,
+            warmup,
+            batch,
             runs,
         } => {
+            ensure!(
+                !graph || !matches!(args.device, Backend::Cpu),
+                "graph requires CUDA"
+            );
+            ensure!(batch > 0, "batch must be >= 1");
             ensure!(
                 output != input && output != args.weights,
                 "refusing to overwrite inputs"
@@ -119,33 +277,71 @@ fn main() -> Result<()> {
             let model = Coarse::load(&args.weights, device.clone(), dtype)?;
             let bytes = std::fs::read(&input).with_context(|| input.display().to_string())?;
             let data = SafeTensors::deserialize(&bytes)?;
-            let inputs = model.upload(
-                file::floats(&data, "noise", &[1, 6, 64, 64])?,
-                file::floats(&data, "condition", &[1, 5, 64, 64])?,
-                file::floats(&data, "labels", &[5])?.try_into().unwrap(),
-            )?;
+            let noise_one = file::floats(&data, "noise", &[1, 6, 64, 64])?;
+            let cond_one = file::floats(&data, "condition", &[1, 5, 64, 64])?;
+            let label_one: [f32; 5] = file::floats(&data, "labels", &[5])?.try_into().unwrap();
+            let mut noise = Vec::with_capacity(batch * noise_one.len());
+            let mut cond = Vec::with_capacity(batch * cond_one.len());
+            for _ in 0..batch {
+                noise.extend_from_slice(&noise_one);
+                cond.extend_from_slice(&cond_one);
+            }
+            let labels = vec![label_one; batch];
+            let inputs = model.upload_batch(noise, cond, &labels)?;
             device.sync()?;
             let init_ms = elapsed(started);
-            let start = Instant::now();
-            let mut y = model.forward(inputs.clone())?;
-            device.sync()?;
-            let first_ms = elapsed(start);
-            let mut times = Vec::new();
-            for _ in 0..runs {
+            let mut captured =
+                graph.then(|| burn::tensor::capture(&device, || model.forward(inputs.clone())));
+            if let Some(g) = &captured {
+                ensure!(g.is_hardware(), "CUDA graph capture failed");
+                g.output().as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            let mut pass = || -> Result<_> {
                 let start = Instant::now();
-                y = model.forward(inputs.clone())?;
+                let y = if let Some(g) = &mut captured {
+                    // SAFETY: single thread and stream, fixed inputs, weights and graph
+                    // output alive through every sync. No reads until the final sync.
+                    unsafe { g.replay() }.as_ref().unwrap().clone()
+                } else {
+                    model.forward(inputs.clone())?
+                };
                 device.sync()?;
-                times.push(elapsed(start));
+                Ok((y, elapsed(start)))
+            };
+            let (mut y, first_ms) = pass()?;
+            for _ in 0..warmup {
+                drop(pass()?);
+            }
+            let mut times = Vec::with_capacity(runs);
+            for _ in 0..runs {
+                let (out, ms) = pass()?;
+                times.push(ms);
+                y = out;
             }
             let values = y.try_into_vec_as::<f32>()?;
             ensure!(
                 values.iter().all(|v| v.is_finite()),
                 "non-finite Coarse result"
             );
-            file::save_named(&output, "sample", &[1, 6, 64, 64], &values)?;
+            file::save_named(&output, "sample", &[batch, 6, 64, 64], &values)?;
+            let p50 = if runs > 0 {
+                let mut sorted = times.clone();
+                sorted.sort_by(f64::total_cmp);
+                Some((sorted[(runs - 1) / 2] + sorted[runs / 2]) / 2.)
+            } else {
+                None
+            };
             println!(
                 "{}",
-                json!({"init_ms":init_ms, "first_ms":first_ms, "times_ms":times})
+                json!({
+                    "init_ms": init_ms,
+                    "first_ms": first_ms,
+                    "times_ms": times,
+                    "batch": batch,
+                    "graph": graph,
+                    "p50_ms": p50,
+                    "per_win_ms": p50.map(|v| v / batch as f64),
+                })
             );
             return Ok(());
         }
@@ -166,17 +362,32 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "http")]
         Mode::Serve(opts) => {
+            let coarse_path = opts.coarse_path();
+            let base_path = http::resolve_base_weights(opts.base_weights.as_deref());
             let model = Decoder::load(&args.weights, device.clone(), dtype)?;
-            let coarse = Coarse::load(&opts.coarse_path()?, device, dtype)?;
+            let coarse = Coarse::load(&coarse_path, device.clone(), dtype)?;
+            let base = BaseModel::load(&base_path, device, dtype)?;
             model.sync()?;
-            return http::serve(opts, model, coarse, args.device);
+            return http::serve(opts, model, coarse, base, args.device);
         }
         #[cfg(feature = "http")]
-        Mode::Managed { seed, planner } => {
+        Mode::Managed(opts) => {
+            let coarse_path = opts.coarse_path();
+            let base_path = http::resolve_base_weights(opts.base_weights.as_deref());
             let decoder = Decoder::load(&args.weights, device.clone(), dtype)?;
-            let coarse = Coarse::load(std::path::Path::new(peer::COARSE), device, dtype)?;
+            let coarse = Coarse::load(&coarse_path, device.clone(), dtype)?;
+            let base = BaseModel::load(&base_path, device, dtype)?;
             decoder.sync()?;
-            return peer::managed(seed, planner, decoder, coarse, &args.weights, args.device);
+            return http::managed(
+                opts,
+                decoder,
+                coarse,
+                base,
+                &args.weights,
+                &coarse_path,
+                &base_path,
+                args.device,
+            );
         }
     };
 

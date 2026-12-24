@@ -1,6 +1,17 @@
 use super::{Grid, Rect};
+pub use crate::tile_log::{CacheStats, LayerCacheStats};
 use lru::LruCache;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+static DISK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(super) type Key = (i32, i32);
 type Window = Arc<Vec<f32>>;
@@ -13,6 +24,22 @@ pub(super) enum Layer {
 }
 
 impl Layer {
+    #[inline]
+    fn idx(self) -> usize {
+        match self {
+            Self::Coarse => 0,
+            Self::Init => 1,
+            Self::Latent => 2,
+            Self::Residual => 3,
+        }
+    }
+    fn disk_subdir(self) -> Option<&'static str> {
+        match self {
+            Self::Coarse => Some("coarse"),
+            Self::Latent => Some("latent"),
+            Self::Init | Self::Residual => None,
+        }
+    }
     fn geometry(self) -> (i32, i32, usize) {
         match self {
             Self::Coarse => (64, 48, 6),
@@ -33,33 +60,270 @@ impl Layer {
     }
 }
 
+const MEMINFO_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Read Linux `(MemTotal, MemAvailable)` in bytes from `/proc/meminfo`.
+fn read_linux_meminfo_bytes() -> Option<(usize, usize)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total_kib = None;
+    let mut avail_kib = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kib = rest.split_whitespace().next()?.parse::<usize>().ok();
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kib = rest.split_whitespace().next()?.parse::<usize>().ok();
+        }
+        if total_kib.is_some() && avail_kib.is_some() {
+            break;
+        }
+    }
+    Some((total_kib? * 1024, avail_kib? * 1024))
+}
+
+/// Compute a demand-driven cache limit from current occupancy and host RAM.
+/// Leaves 2–4 GiB OS headroom (25% of MemTotal clamped to [2 GiB, 4 GiB]) and caps at
+/// `min(max_cap, MemTotal / 2)`, shrinking automatically if `mem_available` dips below reserve.
+fn compute_dynamic_limit(
+    bytes: usize,
+    soft_floor: usize,
+    max_cap: usize,
+    mem_total: usize,
+    mem_available: usize,
+) -> usize {
+    let reserve = (mem_total / 4).clamp(2usize << 30, 4usize << 30);
+    let host_cap = (mem_total / 2).min(max_cap).max(soft_floor);
+    let target = if mem_available >= reserve {
+        bytes.saturating_add(mem_available - reserve)
+    } else {
+        bytes.saturating_sub(reserve - mem_available)
+    };
+    target.clamp(soft_floor, host_cap)
+}
+
 pub(super) struct Cache {
-    items: LruCache<(Layer, Key), Window>,
+    layers: [LruCache<Key, Window>; 4],
+    layer_bytes: [usize; 4],
     bytes: usize,
     limit: usize,
+    soft_floor: usize,
+    auto_max: Option<usize>,
+    last_mem_check: Option<Instant>,
+    disk_dir: Option<PathBuf>,
+    created_dirs: HashSet<PathBuf>,
+    stats: CacheStats,
 }
+
 impl Cache {
     pub(super) fn new(limit: usize) -> Self {
+        Self::build(limit, None)
+    }
+
+    pub(super) fn new_expandable(soft_floor: usize, max_cap: usize) -> Self {
+        let cap = max_cap.max(soft_floor);
+        let mut cache = Self::build(soft_floor, Some(cap));
+        cache.refresh_dynamic_limit(true);
+        cache
+    }
+
+    pub(super) fn set_disk_dir(&mut self, dir: PathBuf) {
+        self.disk_dir = Some(dir);
+        self.created_dirs.clear();
+    }
+
+    fn build(soft_floor: usize, auto_max: Option<usize>) -> Self {
         Self {
-            items: LruCache::unbounded(),
+            layers: [
+                LruCache::unbounded(),
+                LruCache::unbounded(),
+                LruCache::unbounded(),
+                LruCache::unbounded(),
+            ],
+            layer_bytes: [0; 4],
             bytes: 0,
-            limit,
+            limit: soft_floor,
+            soft_floor,
+            auto_max,
+            last_mem_check: None,
+            disk_dir: None,
+            created_dirs: HashSet::new(),
+            stats: CacheStats::default(),
         }
     }
-    pub(super) fn get(&mut self, layer: Layer, key: Key) -> Option<Window> {
-        self.items.get(&(layer, key)).cloned()
+
+    fn disk_path(root: &Path, layer: Layer, key: Key) -> Option<(PathBuf, PathBuf)> {
+        let sub = layer.disk_subdir()?;
+        let bx = key.0.div_euclid(16);
+        let bz = key.1.div_euclid(16);
+        let bucket = root.join(sub).join(format!("{bx}_{bz}"));
+        let file = bucket.join(format!("{}_{}.f32", key.0, key.1));
+        Some((bucket, file))
     }
-    pub(super) fn put(&mut self, layer: Layer, key: Key, data: Vec<f32>) -> Window {
+
+    fn read_disk(&self, layer: Layer, key: Key) -> Option<Vec<f32>> {
+        let root = self.disk_dir.as_deref()?;
+        let (_, path) = Self::disk_path(root, layer, key)?;
+        let bytes = std::fs::read(&path).ok()?;
+        let expected_len = layer.len();
+        if bytes.len() != expected_len * 4 {
+            return None;
+        }
+        let mut floats = Vec::with_capacity(expected_len);
+        for chunk in bytes.chunks_exact(4) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if !v.is_finite() {
+                return None;
+            }
+            floats.push(v);
+        }
+        Some(floats)
+    }
+
+    fn write_disk(&mut self, layer: Layer, key: Key, data: &[f32]) {
+        let Some(root) = self.disk_dir.as_deref() else {
+            return;
+        };
+        let Some((bucket, path)) = Self::disk_path(root, layer, key) else {
+            return;
+        };
+        if !self.created_dirs.contains(&bucket) {
+            if std::fs::create_dir_all(&bucket).is_err() {
+                return;
+            }
+            self.created_dirs.insert(bucket.clone());
+        }
+        let mut bytes = Vec::with_capacity(data.len() * 4);
+        for &v in data {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let seq = DISK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = bucket.join(format!(".tmp.{}.{seq}.f32", std::process::id()));
+        if std::fs::write(&tmp, &bytes).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    fn insert_ram(&mut self, layer: Layer, key: Key, data: Vec<f32>) -> Window {
+        let idx = layer.idx();
         let window = Arc::new(data);
-        self.bytes += window.capacity() * 4;
-        if let Some(old) = self.items.put((layer, key), window.clone()) {
-            self.bytes -= old.capacity() * 4;
+        let added = window.capacity() * 4;
+        self.bytes += added;
+        self.layer_bytes[idx] += added;
+        if let Some(old) = self.layers[idx].put(key, window.clone()) {
+            let removed = old.capacity() * 4;
+            self.bytes = self.bytes.saturating_sub(removed);
+            self.layer_bytes[idx] = self.layer_bytes[idx].saturating_sub(removed);
         }
-        while self.bytes > self.limit {
-            let (_, old) = self.items.pop_lru().unwrap();
-            self.bytes -= old.capacity() * 4;
+        self.layer_stats_mut(layer).puts += 1;
+        // Periodically check host RAM when above soft floor (handles both expansion and pressure).
+        if self.bytes > self.limit || self.bytes > self.soft_floor {
+            self.refresh_dynamic_limit(self.bytes > self.limit);
         }
+        self.evict_to_limit();
         window
+    }
+
+    fn total_entries(&self) -> usize {
+        self.layers.iter().map(LruCache::len).sum()
+    }
+
+    fn layer_stats_mut(&mut self, layer: Layer) -> &mut LayerCacheStats {
+        match layer {
+            Layer::Coarse => &mut self.stats.coarse,
+            Layer::Init => &mut self.stats.init,
+            Layer::Latent => &mut self.stats.latent,
+            Layer::Residual => &mut self.stats.residual,
+        }
+    }
+
+    fn refresh_dynamic_limit(&mut self, force: bool) {
+        let Some(max_cap) = self.auto_max else {
+            return;
+        };
+        let now = Instant::now();
+        if !force
+            && let Some(prev) = self.last_mem_check
+            && now.duration_since(prev) < MEMINFO_REFRESH_INTERVAL
+        {
+            return;
+        }
+        self.last_mem_check = Some(now);
+        if let Some((total, avail)) = read_linux_meminfo_bytes() {
+            self.limit = compute_dynamic_limit(self.bytes, self.soft_floor, max_cap, total, avail);
+        }
+    }
+
+    fn pop_layer_lru(&mut self, layer: Layer) -> bool {
+        let idx = layer.idx();
+        let Some((_, old)) = self.layers[idx].pop_lru() else {
+            return false;
+        };
+        let freed = old.capacity() * 4;
+        self.layer_bytes[idx] = self.layer_bytes[idx].saturating_sub(freed);
+        self.bytes = self.bytes.saturating_sub(freed);
+        self.layer_stats_mut(layer).evictions += 1;
+        true
+    }
+
+    fn evict_to_limit(&mut self) {
+        if self.bytes <= self.limit {
+            return;
+        }
+        // 1. Trim stale Init windows (> 12.5% of limit): once Latent is cached, Init is dead weight.
+        let init_soft = self.limit / 8;
+        while self.bytes > self.limit && self.layer_bytes[Layer::Init.idx()] > init_soft {
+            if !self.pop_layer_lru(Layer::Init) {
+                break;
+            }
+        }
+        // 2. Trim Residual windows (> 55% of limit) so 1 MiB decoder tiles cannot wipe Latent.
+        let residual_soft = (self.limit * 55) / 100;
+        while self.bytes > self.limit && self.layer_bytes[Layer::Residual.idx()] > residual_soft {
+            if !self.pop_layer_lru(Layer::Residual) {
+                break;
+            }
+        }
+        // 3. Fallback priority: Init -> Residual -> Latent -> Coarse.
+        for layer in [Layer::Init, Layer::Residual, Layer::Latent, Layer::Coarse] {
+            while self.bytes > self.limit {
+                if !self.pop_layer_lru(layer) {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn get(&mut self, layer: Layer, key: Key) -> Option<Window> {
+        if let Some(hit) = self.layers[layer.idx()].get(&key).cloned() {
+            self.layer_stats_mut(layer).hits += 1;
+            return Some(hit);
+        }
+        if let Some(disk_data) = self.read_disk(layer, key) {
+            let win = self.insert_ram(layer, key, disk_data);
+            let stats = self.layer_stats_mut(layer);
+            stats.hits += 1;
+            stats.disk_hits += 1;
+            return Some(win);
+        }
+        self.layer_stats_mut(layer).misses += 1;
+        None
+    }
+
+    pub(super) fn put(&mut self, layer: Layer, key: Key, data: Vec<f32>) -> Window {
+        self.write_disk(layer, key, &data);
+        self.insert_ram(layer, key, data)
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        CacheStats {
+            bytes: self.bytes,
+            limit_bytes: self.limit,
+            entries: self.total_entries(),
+            ..self.stats
+        }
     }
 }
 

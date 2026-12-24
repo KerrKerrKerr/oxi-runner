@@ -59,6 +59,13 @@ fn fill_gaussian(mut state: u64, out: &mut [f32]) {
     }
 }
 
+/// Generate one full single-channel `side x side` Gaussian noise tile for caching.
+pub(super) fn gaussian_tile(seed: u64, ty: i64, tx: i64, side: usize) -> Vec<f32> {
+    let mut tile = vec![0.; side * side];
+    fill_gaussian(tile_seed(seed, ty, tx), &mut tile);
+    tile
+}
+
 /// Crop a square from the infinite field with `side`-pixel noise tiles.
 pub fn gaussian(seed: u64, i: i32, j: i32, side: usize, channels: usize) -> Vec<f32> {
     let mut out = vec![0.; channels * side * side];

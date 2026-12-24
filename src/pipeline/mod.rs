@@ -1,5 +1,5 @@
 //! Pinned 30 m world. All coordinates are absolute and all fields are planar.
-//! Only the Base U-Net's forward pass crosses the Python boundary.
+//! Coarse, Base, and Decoder all execute natively inside Burn.
 mod conditioning;
 mod plates;
 mod reconstruct;
@@ -8,12 +8,16 @@ mod windows;
 use crate::{Stage, coarse::Coarse, decoder::Decoder};
 use anyhow::{Result, ensure};
 use conditioning::{Conditioning, gaussian};
+use lru::LruCache;
 use rayon::prelude::*;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
+    num::NonZeroUsize,
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
+pub use windows::{CacheStats, LayerCacheStats};
 use windows::{Cache, Key, Layer, Windows};
 
 #[derive(Debug, Clone, Copy)]
@@ -173,6 +177,8 @@ pub struct Settings {
     pub latent_batch: usize,
     pub decoder_batch: usize,
     pub cache_mb: usize,
+    /// When `Some(max_mb)`, cache expands on demand up to `max_mb` based on host `MemAvailable`.
+    pub cache_max_mb: Option<usize>,
 }
 
 pub struct World<B> {
@@ -182,6 +188,7 @@ pub struct World<B> {
     conditioning: Conditioning,
     config: Settings,
     cache: Cache,
+    decoder_noise_tiles: LruCache<(i64, i64), Arc<Vec<f32>>>,
     pub counts: [u64; 3],
     timings: Timings,
 }
@@ -199,12 +206,18 @@ impl<B: Base> World<B> {
         ensure!(
             (1..=32).contains(&config.latent_batch)
                 && (1..=6).contains(&config.decoder_batch)
-                && (64..=4096).contains(&config.cache_mb)
+                && (64..=32768).contains(&config.cache_mb)
+                && config
+                    .cache_max_mb
+                    .is_none_or(|m| m >= config.cache_mb && m <= 32768)
                 && config.plains_bias <= 100,
             "invalid runner settings"
         );
         let conditioning = Conditioning::load(stats, config.tectonic_bpp)?;
-        let cache = Cache::new(config.cache_mb << 20);
+        let cache = match config.cache_max_mb {
+            Some(max_mb) => Cache::new_expandable(config.cache_mb << 20, max_mb << 20),
+            None => Cache::new(config.cache_mb << 20),
+        };
         Ok(Self {
             coarse,
             decoder,
@@ -212,6 +225,7 @@ impl<B: Base> World<B> {
             conditioning,
             config,
             cache,
+            decoder_noise_tiles: LruCache::new(NonZeroUsize::new(128).unwrap()),
             counts: [0; 3],
             timings: Timings::default(),
         })
@@ -219,6 +233,14 @@ impl<B: Base> World<B> {
 
     pub fn timings(&self) -> Timings {
         self.timings
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+
+    pub fn set_window_disk_dir(&mut self, dir: std::path::PathBuf) {
+        self.cache.set_disk_dir(dir);
     }
 
     fn stitch(&mut self, windows: &Windows, rect: Rect) -> Grid {
@@ -231,7 +253,11 @@ impl<B: Base> World<B> {
     pub fn change_seed(&mut self, seed: u64) {
         if self.config.seed != seed {
             self.config.seed = seed;
-            self.cache = Cache::new(self.config.cache_mb << 20);
+            self.cache = match self.config.cache_max_mb {
+                Some(max_mb) => Cache::new_expandable(self.config.cache_mb << 20, max_mb << 20),
+                None => Cache::new(self.config.cache_mb << 20),
+            };
+            self.decoder_noise_tiles.clear();
         }
     }
 
@@ -253,10 +279,7 @@ impl<B: Base> World<B> {
         // eviction by a recursive latent lookup cannot invalidate a decoder hit.
         for group in missing.chunks(64) {
             let fields = match layer {
-                Layer::Coarse => group
-                    .iter()
-                    .map(|&key| self.coarse_window(key))
-                    .collect::<Result<_>>()?,
+                Layer::Coarse => self.coarse_windows(group)?,
                 Layer::Init | Layer::Latent => {
                     self.latent_windows(group, layer == Layer::Latent)?
                 }
@@ -274,25 +297,45 @@ impl<B: Base> World<B> {
         Ok(pinned)
     }
 
-    fn coarse_window(&mut self, (i, j): Key) -> Result<Vec<f32>> {
-        let started = Instant::now();
-        let (noise, condition, labels) = self.conditioning.inputs(self.config.seed, i * 48, j * 48);
-        self.timings.coarse_conditioning += started.elapsed();
-        let started = Instant::now();
-        let inputs = self.coarse.upload(noise, condition, labels)?;
-        let mut output = self.coarse.forward(inputs)?.try_into_vec_as::<f32>()?;
-        // Pinned WorldPipeline config, including the depth -> fifth percentile transform.
-        for (c, plane) in output.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
-            for v in plane {
-                *v = *v * conditioning::STDS[c] + conditioning::MEANS[c];
+    fn coarse_windows(&mut self, keys: &[Key]) -> Result<Vec<Vec<f32>>> {
+        let mut result = Vec::with_capacity(keys.len());
+        let batch_cap = if *self.coarse.device() == burn::tensor::Device::flex() {
+            1
+        } else {
+            4
+        };
+        for batch in keys.chunks(batch_cap) {
+            let started = Instant::now();
+            let mut noise = Vec::with_capacity(batch.len() * crate::coarse::NOISE_LEN);
+            let mut condition = Vec::with_capacity(batch.len() * crate::coarse::CONDITION_LEN);
+            let mut labels = Vec::with_capacity(batch.len());
+            for &(i, j) in batch {
+                let (n, c, l) = self.conditioning.inputs(self.config.seed, i * 48, j * 48);
+                noise.extend(n);
+                condition.extend(c);
+                labels.push(l);
             }
+            self.timings.coarse_conditioning += started.elapsed();
+
+            let started = Instant::now();
+            let inputs = self.coarse.upload_batch(noise, condition, &labels)?;
+            let mut output = self.coarse.forward(inputs)?.try_into_vec_as::<f32>()?;
+            // Pinned WorldPipeline config, including the depth -> fifth percentile transform.
+            for win in output.chunks_exact_mut(crate::coarse::NOISE_LEN) {
+                for (c, plane) in win.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
+                    for v in plane {
+                        *v = *v * conditioning::STDS[c] + conditioning::MEANS[c];
+                    }
+                }
+                for p in 0..4096 {
+                    win[4096 + p] = win[p] - win[4096 + p];
+                }
+                result.push(win.to_vec());
+            }
+            self.timings.coarse_model += started.elapsed();
+            self.counts[0] += batch.len() as u64;
         }
-        for p in 0..4096 {
-            output[4096 + p] = output[p] - output[4096 + p];
-        }
-        self.timings.coarse_model += started.elapsed();
-        self.counts[0] += 1;
-        Ok(output)
+        Ok(result)
     }
 
     fn coarse_fields(&mut self, rects: &[Rect]) -> Result<Vec<Grid>> {
@@ -413,12 +456,56 @@ impl<B: Base> World<B> {
             let mut z = Vec::with_capacity(n * 4 * 4096);
             let mut noise = vec![0.; batch.len() * 512 * 512];
             let started = Instant::now();
-            noise
-                .par_chunks_mut(512 * 512)
-                .zip(batch)
-                .for_each(|(dst, r)| {
-                    conditioning::gaussian_into(seed, r.i * 8, r.j * 8, 512, dst);
-                });
+            // 384-stride decoder windows overlap up to four 512x512 Gaussian tiles;
+            // pin hits for this batch in a local map before inserting misses so LRU
+            // eviction during `put` can never evict a tile needed by an earlier window
+            // in the same batch (which previously panicked on `get().unwrap()`).
+            let mut batch_tiles: HashMap<(i64, i64), Arc<Vec<f32>>> = HashMap::new();
+            let mut missing_tiles: BTreeSet<(i64, i64)> = BTreeSet::new();
+            for r in batch {
+                let (i, j) = (i64::from(r.i * 8), i64::from(r.j * 8));
+                for y in i.div_euclid(512)..=(i + 511).div_euclid(512) {
+                    for x in j.div_euclid(512)..=(j + 511).div_euclid(512) {
+                        if batch_tiles.contains_key(&(y, x)) {
+                            continue;
+                        }
+                        if let Some(tile) = self.decoder_noise_tiles.get(&(y, x)) {
+                            batch_tiles.insert((y, x), Arc::clone(tile));
+                        } else {
+                            missing_tiles.insert((y, x));
+                        }
+                    }
+                }
+            }
+            if !missing_tiles.is_empty() {
+                let keys_vec: Vec<(i64, i64)> = missing_tiles.into_iter().collect();
+                let built: Vec<((i64, i64), Arc<Vec<f32>>)> = keys_vec
+                    .into_par_iter()
+                    .map(|(y, x)| ((y, x), Arc::new(conditioning::gaussian_tile(seed, y, x, 512))))
+                    .collect();
+                for (k, tile) in built {
+                    self.decoder_noise_tiles.put(k, Arc::clone(&tile));
+                    batch_tiles.insert(k, tile);
+                }
+            }
+            for (dst, r) in noise.chunks_exact_mut(512 * 512).zip(batch) {
+                let (i, j) = (i64::from(r.i * 8), i64::from(r.j * 8));
+                for y in i.div_euclid(512)..=(i + 511).div_euclid(512) {
+                    let top = i.max(y * 512);
+                    let bottom = (i + 512).min((y + 1) * 512);
+                    for x in j.div_euclid(512)..=(j + 511).div_euclid(512) {
+                        let left = j.max(x * 512);
+                        let right = (j + 512).min((x + 1) * 512);
+                        let width = (right - left) as usize;
+                        let tile = &batch_tiles[&(y, x)];
+                        for row in top..bottom {
+                            let src = (row - y * 512) as usize * 512 + (left - x * 512) as usize;
+                            let d = (row - i) as usize * 512 + (left - j) as usize;
+                            dst[d..d + width].copy_from_slice(&tile[src..src + width]);
+                        }
+                    }
+                }
+            }
             self.timings.decoder_noise += started.elapsed();
             noise.reserve((n - batch.len()) * 512 * 512);
             let started = Instant::now();

@@ -1,9 +1,17 @@
 //! Terrain Diffusion inference, independent of transport and the game server.
+pub mod base;
 pub mod coarse;
 pub mod decoder;
+mod edm;
 pub mod file;
 #[cfg(feature = "http")]
+pub mod overview;
+#[cfg(feature = "http")]
 pub mod pipeline;
+#[cfg(feature = "http")]
+pub mod tile_log;
+#[cfg(feature = "http")]
+pub mod watershed;
 
 use anyhow::Result;
 
