@@ -706,33 +706,43 @@ fn read_i32(cur: &mut &[u8]) -> Result<i32> {
     Ok(v)
 }
 
-fn read_alias(path: &Path) -> Option<String> {
+// A single digest covers an unsplit coarse component. For a split, index by
+// the same sorted world cells used to name the file. Zero means unsurveyed.
+type PlanKey = [u8; 32];
+
+fn read_alias(path: &Path, cells: usize) -> Option<Vec<PlanKey>> {
     let data = std::fs::read(path).ok()?;
-    if data.len() != 64 {
+    if data.len() != 64 && data.len() != (cells + 1) * 32 {
         return None;
     }
+    let (keys, checksum) = data.split_at(data.len() - 32);
     let name = path.file_name()?.to_str()?;
     let mut h = Sha256::new();
     h.update(name.as_bytes());
-    h.update(&data[..32]);
-    if h.finalize().as_slice() != &data[32..] {
+    h.update(keys);
+    if h.finalize().as_slice() != checksum {
         return None;
     }
-    Some(hex_encode(&data[..32]))
+    let (keys, _) = keys.as_chunks::<32>();
+    Some(if keys.len() == 1 { vec![keys[0]; cells] } else { keys.to_vec() })
 }
 
-fn save_alias(path: &Path, key_hex: &str) -> Result<()> {
-    let raw = hex_decode(key_hex)?;
-    ensure!(raw.len() == 32, "bad alias key length");
+fn save_alias(path: &Path, keys: &[PlanKey]) -> Result<()> {
+    ensure!(!keys.is_empty(), "empty alias");
+    let raw = if keys.iter().all(|key| *key == keys[0]) {
+        &keys[0][..]
+    } else {
+        keys.as_flattened()
+    };
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
         .context("bad alias filename")?;
     let mut h = Sha256::new();
     h.update(name.as_bytes());
-    h.update(&raw);
-    let mut out = Vec::with_capacity(64);
-    out.extend_from_slice(&raw);
+    h.update(raw);
+    let mut out = Vec::with_capacity(raw.len() + 32);
+    out.extend_from_slice(raw);
     out.extend_from_slice(&h.finalize());
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1304,7 +1314,7 @@ impl WatershedEngine {
             }
         }
         ensure!(!cells.is_empty(), "empty discovered coast");
-        let fallback_owner = cells[0];
+        let anchor_idx = cells.binary_search(&cell).map_err(|_| anyhow::anyhow!("missing anchor"))?;
 
         let mut coarse_hasher = Sha256::new();
         for &(cx, cz) in &cells {
@@ -1313,19 +1323,23 @@ impl WatershedEngine {
         }
         let coarse_hex = format!("{:x}", coarse_hasher.finalize());
         let alias_path = self.plan_dir.as_ref().map(|d| d.join(format!("{coarse_hex}.ref")));
-        let alias_digest = alias_path.as_deref().and_then(read_alias);
+        let mut aliases = alias_path.as_deref()
+            .and_then(|path| read_alias(path, cells.len()))
+            .unwrap_or_else(|| vec![[0; 32]; cells.len()]);
+        let anchor_key = aliases[anchor_idx];
+        let alias_digest = (anchor_key != [0; 32]).then(|| hex_encode(&anchor_key));
 
-        let mut plan = match alias_digest.as_deref() {
-            Some(dig) => self.lookup_cached_plan(dig, found, &mut progress, world),
-            None => None,
-        };
-        if plan.is_none() {
+        let cached = alias_digest.as_deref()
+            .and_then(|dig| self.lookup_cached_plan(dig, found, &mut progress, world));
+        let mut plan_arc = if let Some(plan) = cached {
+            plan
+        } else {
             progress.phase(
                 "generating heights",
-                &format!("{} coarse land cells, owner={fallback_owner:?}", cells.len()),
+                &format!("{} coarse land cells, anchor={cell:?}", cells.len()),
                 world,
             );
-            plan = Some(self.build_continent(
+            let plan = self.build_continent(
                 world,
                 seed,
                 &mut coast,
@@ -1333,9 +1347,25 @@ impl WatershedEngine {
                 alias_digest.as_deref(),
                 &mut progress,
                 water_log,
-            )?);
-        }
-        let mut plan_arc = plan.unwrap();
+            )?;
+            // The common latent survey may have split this coarse component.
+            // Only cache cells belonging to the requested piece.
+            let home = plan.land_key().unwrap_or(&coarse_hex);
+            let digest: PlanKey = hex_decode(home)?.try_into()
+                .map_err(|_| anyhow::anyhow!("bad plan key length"))?;
+            for (&(x, z), key) in cells.iter().zip(&mut aliases) {
+                let i = (x - coast.base.0) as usize * coast.size + (z - coast.base.1) as usize;
+                if coast.land[i] {
+                    *key = digest;
+                }
+            }
+            plan
+        };
+        let selected = aliases[anchor_idx];
+        ensure!(selected != [0; 32], "survey lost its anchor");
+        let mut keys = aliases.iter();
+        cells.retain(|_| keys.next() == Some(&selected));
+        let fallback_owner = cells[0];
         let fresh = plan_arc.owner().is_none();
         if fresh {
             let plan_mut = Arc::make_mut(&mut plan_arc);
@@ -1359,7 +1389,7 @@ impl WatershedEngine {
             }
             if let Some(ref ap) = alias_path
                 && alias_digest.as_deref() != Some(home.as_str())
-                && let Err(exc) = save_alias(ap, &home)
+                && let Err(exc) = save_alias(ap, &aliases)
             {
                 eprintln!("worldgen: could not save alias for {owner:?}: {exc}");
             }
@@ -2914,8 +2944,13 @@ mod tests {
 
         let alias = dir.join("coarse.ref");
         let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        save_alias(&alias, digest).unwrap();
-        assert_eq!(read_alias(&alias).as_deref(), Some(digest));
+        let key: PlanKey = hex_decode(digest).unwrap().try_into().unwrap();
+        save_alias(&alias, &[key; 3]).unwrap();
+        assert_eq!(read_alias(&alias, 3).unwrap(), [key; 3]);
+        let split = [key, [0; 32], [7; 32]];
+        save_alias(&alias, &split).unwrap();
+        assert_eq!(read_alias(&alias, 3).unwrap(), split);
+        assert!(read_alias(&alias, 2).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

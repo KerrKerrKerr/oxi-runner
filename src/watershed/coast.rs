@@ -55,6 +55,7 @@ pub struct CoarseTile {
 
 pub struct Coast {
     pub base: (i32, i32),
+    pub anchor: (i32, i32),
     pub size: usize,
     pub outline: Vec<(i32, i32)>,
     pub inside: Vec<bool>, // size * size
@@ -207,6 +208,7 @@ where
     let owned = binary_propagation_faces(&seed, &dry, size, size);
     Ok(Coast {
         base: (base_x, base_z),
+        anchor: start,
         size,
         outline,
         inside,
@@ -273,17 +275,28 @@ fn shore_labels(field: &[f32], size: usize) -> (Vec<u32>, u32) {
     (labels, count)
 }
 
-/// Select the restored latent component with maximum coarse overlap.
-pub fn connected_land(field: &[f32], fsize: usize, coarse: &[bool], csize: usize) -> Vec<bool> {
+/// On the first (common) survey, partition the coarse lookups by the latent
+/// land covering most of each cell. On later expansions follow the selected
+/// subset by overlap, even when component labels change with the padding.
+fn connected_land(
+    field: &[f32],
+    fsize: usize,
+    coarse: &mut [bool],
+    csize: usize,
+    anchor: Option<usize>,
+) -> Vec<bool> {
     let (labels, count) = shore_labels(field, fsize);
     if count == 0 {
         return vec![false; fsize * fsize];
     }
     let cell = CELL as usize;
     let mut overlap = vec![0u64; count as usize + 1];
+    let mut owners = vec![0usize; coarse.len()];
+    let mut votes = vec![(usize::MAX, 0usize); overlap.len()];
     for ci in 0..csize {
         for cj in 0..csize {
-            if !coarse[ci * csize + cj] {
+            let idx = ci * csize + cj;
+            if !coarse[idx] {
                 continue;
             }
             for di in 0..cell {
@@ -292,6 +305,16 @@ pub fn connected_land(field: &[f32], fsize: usize, coarse: &[bool], csize: usize
                     let lbl = labels[row + dj] as usize;
                     if lbl != 0 {
                         overlap[lbl] += 1;
+                        if anchor.is_some() {
+                            let vote = &mut votes[lbl];
+                            if vote.0 != idx {
+                                *vote = (idx, 0);
+                            }
+                            vote.1 += 1;
+                            if vote.1 > cell * cell / 2 {
+                                owners[idx] = lbl;
+                            }
+                        }
                     }
                 }
             }
@@ -305,7 +328,26 @@ pub fn connected_land(field: &[f32], fsize: usize, coarse: &[bool], csize: usize
     if best_w == 0 || best_lbl == 0 {
         return vec![false; fsize * fsize];
     }
-    labels.into_iter().map(|l| l as usize == best_lbl).collect()
+    // A coastal knoll can win a single cell. Avoid repeating a whole survey
+    // for such fragments: require four coarse cells of overlap (about two
+    // million square blocks, one source at default scale and density).
+    let selected = if let Some(idx) = anchor {
+        let owner = |id: usize| {
+            if overlap[id] < (4 * cell * cell) as u64 {
+                best_lbl
+            } else {
+                id
+            }
+        };
+        let selected = owner(owners[idx]);
+        for (owned, id) in coarse.iter_mut().zip(owners) {
+            *owned &= owner(id) == selected;
+        }
+        selected
+    } else {
+        best_lbl
+    };
+    labels.into_iter().map(|l| l as usize == selected).collect()
 }
 
 /// Survey latent elevation over the coarse polygon + halo, extending dynamically if
@@ -384,8 +426,12 @@ where
                 }
             }
         }
+        let anchor = keys.is_empty().then(|| {
+            (coast.anchor.0 - coast.base.0) as usize * coast.size
+                + (coast.anchor.1 - coast.base.1) as usize
+        });
         keys.extend(pending.drain());
-        land = connected_land(&field, fsize, &coast.land, coast.size);
+        land = connected_land(&field, fsize, &mut coast.land, coast.size, anchor);
 
         let near_edge = (0..cell).any(|r| {
             (0..fsize).any(|c| {

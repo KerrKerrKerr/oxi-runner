@@ -54,8 +54,8 @@ mod beach_tests {
 
     #[test]
     fn independent_surveys_agree_on_beach_ownership() {
-        let survey = |anchor| {
-            let mut coast = discover_side(anchor, 4.0, 5.5);
+        let survey = |anchor, coarse_bridge| {
+            let mut coast = discover_side(anchor, coarse_bridge, 5.5);
             let (_, land, size, _) = latent_terrain(&mut coast, 5.5, |keys| {
                 let mut tiles = Vec::new();
                 for &(a, b) in keys {
@@ -73,18 +73,52 @@ mod beach_tests {
             })
             .unwrap();
             let base = coast.base;
+            for x in [16, 23] {
+                let i = x - base.0;
+                let j = 20 - base.1;
+                let owns = (0..coast.size as i32).contains(&i)
+                    && coast.land[i as usize * coast.size + j as usize];
+                assert_eq!(owns, x == anchor);
+            }
             move |x: i32| {
                 let i = x - base.0 * CELL;
                 let j = (20 - base.1) * CELL + CELL / 2;
                 (0..size as i32).contains(&i) && land[i as usize * size + j as usize]
             }
         };
-        let left = survey(16);
-        let right = survey(23);
-        for x in 16 * CELL..24 * CELL {
-            assert_ne!(left(x), right(x), "gap or overlap at {x}");
+        // Also check a coarse ridge that resolves to a low bridge only in
+        // the latent survey. Both sides must remain independently discoverable.
+        for coarse_bridge in [4.0, 20.0] {
+            let left = survey(16, coarse_bridge);
+            let right = survey(23, coarse_bridge);
+            for x in 16 * CELL..24 * CELL {
+                assert_ne!(left(x), right(x), "gap or overlap at {x}");
+            }
+            assert!(left(16 * CELL) && right(23 * CELL));
         }
-        assert!(left(16 * CELL) && right(23 * CELL));
+    }
+
+    #[test]
+    fn a_single_high_beach_cell_does_not_trigger_a_second_survey() {
+        let c = CELL as usize;
+        let n = 10 * c;
+        let mut field = vec![-5.0; n * n];
+        for i in 2 * c..6 * c {
+            field[i * n + 2 * c..i * n + 6 * c].fill(40.0);
+        }
+        for i in 6 * c..8 * c {
+            field[i * n + 3 * c..i * n + 4 * c].fill(if i < 7 * c { 1.0 } else { 40.0 });
+        }
+        let mut coarse = vec![false; 100];
+        for i in 2..6 {
+            coarse[i * 10 + 2..i * 10 + 6].fill(true);
+        }
+        coarse[63] = true;
+        coarse[73] = true;
+        let original = coarse.clone();
+        let land = connected_land(&field, n, &mut coarse, 10, Some(73));
+        assert_eq!(coarse, original);
+        assert!(land[3 * c * n + 3 * c]);
     }
 
     #[test]
@@ -105,7 +139,7 @@ mod beach_tests {
         let select = |i: usize, heights: &[f32]| {
             let mut coarse = vec![false; 16 * 16];
             coarse[i * 16 + 6] = true;
-            connected_land(heights, n, &coarse, 16)
+            connected_land(heights, n, &mut coarse, 16, Some(i * 16 + 6))
         };
         let left = select(4, &field);
         let right = select(11, &field);
