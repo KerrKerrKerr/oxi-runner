@@ -71,10 +71,23 @@ cargo build --locked --release --no-default-features
 ## Model Weights
 
 All three stages are bundled in a single MIT-licensed Hugging Face repository —
-[**BurntSynapse/oxi-terrain-diffusion**](https://huggingface.co/BurntSynapse/oxi-terrain-diffusion):
+[**BurntSynapse/oxi-terrain-diffusion**](https://huggingface.co/BurntSynapse/oxi-terrain-diffusion)
+— with an **optional GitHub Git LFS mirror** on the orphan `weights` branch of
+this repo for environments where Hugging Face is unreachable (regular `master`
+clones stay ~4 MB and do not pull LFS weights).
 
 ```bash
+# Automatic (tries Hugging Face first, falls back to GitHub Git LFS, verifies SHA256SUMS):
+bash tools/fetch_weights.sh ./weights
+
+# Or explicitly from Hugging Face:
 hf download BurntSynapse/oxi-terrain-diffusion --local-dir ./weights
+
+# Or explicitly from the GitHub Git LFS `weights` branch (requires git-lfs):
+git lfs install
+git clone --branch weights --single-branch --depth 1 \
+  https://github.com/KerrKerrKerr/oxi-runner.git ./weights
+# (or: bash tools/fetch_weights.sh ./weights --source gh-lfs)
 ```
 
 | Stage | Weight File | Source |
