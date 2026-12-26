@@ -398,6 +398,7 @@ impl Coarse {
         let step_base = step * BLOCKS * blk_len;
         for (i, block) in self.blocks.iter().enumerate() {
             let off = step_base + i * blk_len;
+            #[allow(clippy::single_range_in_vec_init)]
             let scale = step_scales
                 .clone()
                 .slice([off..off + blk_len])

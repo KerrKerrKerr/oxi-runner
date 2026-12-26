@@ -19,16 +19,22 @@ enum Backend {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum Precision {
+pub enum Precision {
     Fp32,
     Fp16,
 }
 
 #[derive(Parser)]
-#[command(version, about = "Terrain Diffusion 30 m • Oxidation")]
+#[command(
+    version,
+    about = "Pure-Rust Terrain Diffusion 30 m runner, watershed planner, and HTTP server"
+)]
 struct Args {
+    /// Model SafeTensors path (decoder weights for `decode`/`bench`/`serve`/`managed`,
+    /// or the stage checkpoint for `base`/`coarse`). Optional for `serve` when
+    /// `--model-dir` or `--decoder-weights` is provided.
     #[arg(long)]
-    weights: PathBuf,
+    weights: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "cpu")]
     device: Backend,
     #[arg(long, value_enum, default_value = "fp32")]
@@ -91,12 +97,16 @@ enum Mode {
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
     },
-    /// Standalone pure-Rust HTTP terrain server (Coarse + Base + Decoder).
+    /// Standalone pure-Rust HTTP terrain server (Coarse + Base + Decoder + optional watershed rivers).
     #[cfg(feature = "http")]
     Serve(http::Options),
-    /// Oxidation-owned pure-Rust HTTP server with optional pure-Rust watershed rivers.
+    /// Managed HTTP server mode (prints ephemeral loopback port on stdout after warm-up).
     #[cfg(feature = "http")]
     Managed(http::ManagedOptions),
+}
+
+fn require_weights(weights: Option<PathBuf>) -> Result<PathBuf> {
+    weights.context("--weights is required for this subcommand")
 }
 
 fn main() -> Result<()> {
@@ -131,17 +141,18 @@ fn main() -> Result<()> {
             warmup,
             runs,
         } => {
+            let weights = require_weights(args.weights)?;
             ensure!(
                 !graph || !matches!(args.device, Backend::Cpu),
                 "graph requires CUDA"
             );
             if let Some(out) = &output {
                 ensure!(
-                    out != &input && out != &args.weights,
+                    out != &input && out != &weights,
                     "refusing to overwrite inputs"
                 );
             }
-            let model = BaseModel::load(&args.weights, device.clone(), dtype)?;
+            let model = BaseModel::load(&weights, device.clone(), dtype)?;
             model.sync()?;
             let init_ms = elapsed(started);
             let bytes = std::fs::read(&input).with_context(|| input.display().to_string())?;
@@ -265,16 +276,17 @@ fn main() -> Result<()> {
             batch,
             runs,
         } => {
+            let weights = require_weights(args.weights)?;
             ensure!(
                 !graph || !matches!(args.device, Backend::Cpu),
                 "graph requires CUDA"
             );
             ensure!(batch > 0, "batch must be >= 1");
             ensure!(
-                output != input && output != args.weights,
+                output != input && output != weights,
                 "refusing to overwrite inputs"
             );
-            let model = Coarse::load(&args.weights, device.clone(), dtype)?;
+            let model = Coarse::load(&weights, device.clone(), dtype)?;
             let bytes = std::fs::read(&input).with_context(|| input.display().to_string())?;
             let data = SafeTensors::deserialize(&bytes)?;
             let noise_one = file::floats(&data, "noise", &[1, 6, 64, 64])?;
@@ -362,19 +374,30 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "http")]
         Mode::Serve(opts) => {
-            let coarse_path = opts.coarse_path();
-            let base_path = http::resolve_base_weights(opts.base_weights.as_deref());
-            let model = Decoder::load(&args.weights, device.clone(), dtype)?;
+            let (decoder_path, coarse_path, base_path) =
+                opts.resolve_weights(args.weights.as_deref())?;
+            let model = Decoder::load(&decoder_path, device.clone(), dtype)?;
             let coarse = Coarse::load(&coarse_path, device.clone(), dtype)?;
             let base = BaseModel::load(&base_path, device, dtype)?;
             model.sync()?;
-            return http::serve(opts, model, coarse, base, args.device);
+            return http::serve(
+                opts,
+                model,
+                coarse,
+                base,
+                &decoder_path,
+                &coarse_path,
+                &base_path,
+                args.device,
+                args.dtype,
+            );
         }
         #[cfg(feature = "http")]
         Mode::Managed(opts) => {
+            let weights = require_weights(args.weights)?;
             let coarse_path = opts.coarse_path();
             let base_path = http::resolve_base_weights(opts.base_weights.as_deref());
-            let decoder = Decoder::load(&args.weights, device.clone(), dtype)?;
+            let decoder = Decoder::load(&weights, device.clone(), dtype)?;
             let coarse = Coarse::load(&coarse_path, device.clone(), dtype)?;
             let base = BaseModel::load(&base_path, device, dtype)?;
             decoder.sync()?;
@@ -383,7 +406,7 @@ fn main() -> Result<()> {
                 decoder,
                 coarse,
                 base,
-                &args.weights,
+                &weights,
                 &coarse_path,
                 &base_path,
                 args.device,
@@ -391,7 +414,8 @@ fn main() -> Result<()> {
         }
     };
 
-    let model = Decoder::load(&args.weights, device.clone(), dtype)?;
+    let weights = require_weights(args.weights)?;
+    let model = Decoder::load(&weights, device.clone(), dtype)?;
     model.sync()?;
     let init_ms = elapsed(started);
     let batch = paths.len();
@@ -439,7 +463,7 @@ fn main() -> Result<()> {
     let values = Decoder::read(y)?;
     if let Some(path) = output {
         ensure!(
-            path != args.weights && !paths.contains(&path),
+            path != weights && !paths.contains(&path),
             "refusing to overwrite inputs"
         );
         file::save(&path, &[batch, 1, 512, 512], &values)?;

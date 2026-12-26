@@ -91,7 +91,10 @@ def server():
 
 
 with server() as port:
-    assert get("/health") == {"status": "ok"}
+    health = get("/health")
+    assert health.get("status") == "ok", health
+    info = get("/")
+    assert info.get("name") == "oxi-runner" and info.get("rivers") is False, info
     domains = get("/map/domains?bpp=2.727272727272727&vmpb=5.5")
     assert domains["planner"] == "none" and domains["domains"] == [], domains
     assert "error" in get("/terrain?i1=1", 400)

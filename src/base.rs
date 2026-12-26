@@ -817,6 +817,7 @@ impl Stage for BaseModel {
         let slice_scale = |blk: &Block| {
             let start = blk.scale_offset * b;
             let len = blk.out_channels * b;
+            #[allow(clippy::single_range_in_vec_init)]
             input
                 .scales
                 .clone()

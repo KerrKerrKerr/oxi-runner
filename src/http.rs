@@ -3,7 +3,7 @@
 //! warmup, `terrain-tile-v2` disk cache, and pure-Rust `continental-v2` watershed
 //! rivers/lakes — zero Python, zero subprocesses.
 use super::{
-    Backend,
+    Backend, Precision,
     tile_cache::{CacheSpec, TileCache, collect_env_settings, valid_tile_size, weights_recipe},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -36,6 +36,9 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 pub const DEFAULT_COARSE: &str = "model-30m/coarse_model/diffusion_pytorch_model.safetensors";
 pub const DEFAULT_BASE: &str = "model-30m/base_model/diffusion_pytorch_model.safetensors";
+pub const DEFAULT_BPP: f64 = 30.0 / 11.0;
+pub const DEFAULT_VMPB: f64 = 5.5;
+const PLANNER_FINGERPRINT_TAG: &[u8] = b"rust-watershed-continental-v2-plan-v3";
 
 pub fn resolve_base_weights(explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
@@ -51,14 +54,34 @@ pub fn resolve_base_weights(explicit: Option<&Path>) -> PathBuf {
     PathBuf::from(DEFAULT_BASE)
 }
 
+fn first_existing(dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
+    candidates.iter().map(|rel| dir.join(rel)).find(|p| p.is_file())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum NoiseMode {
+    Perlin,
+    Tectonic,
+}
+
 #[derive(clap::Args)]
 pub struct Options {
+    /// Interface/address to bind (use `0.0.0.0` to expose on LAN).
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+    /// TCP port to listen on (`0` picks an ephemeral port).
     #[arg(long, default_value_t = 8000)]
     pub port: u16,
+    /// Directory containing model SafeTensors (auto-discovers decoder, base, and coarse weights).
+    #[arg(long)]
+    pub model_dir: Option<PathBuf>,
+    /// Decoder (`LowResDecoder`) SafeTensors path (alternative to top-level `--weights`).
+    #[arg(long)]
+    pub decoder_weights: Option<PathBuf>,
     /// Burn Base (Latent) EDMUnet2D SafeTensors (defaults to base.safetensors or model-30m/base_model).
     #[arg(long)]
     pub base_weights: Option<PathBuf>,
-    /// Original 30 m Coarse SafeTensors (defaults to model-30m/coarse_model).
+    /// Original 30 m Coarse SafeTensors (defaults to coarse.safetensors or model-30m/coarse_model).
     #[arg(long)]
     pub coarse_weights: Option<PathBuf>,
     /// Base batch size (defaults to 16 on CUDA, 4 on CPU).
@@ -67,23 +90,146 @@ pub struct Options {
     /// Decoder batch size (defaults to 2 on CUDA, 1 on CPU).
     #[arg(long)]
     pub decoder_batch: Option<usize>,
-    /// Window cache size in MiB (defaults to 512 on CUDA, 256 on CPU).
+    /// Window cache size in MiB (defaults to auto 512..8192 on CUDA, 256..8192 on CPU).
     #[arg(long)]
     pub cache_mb: Option<usize>,
+    /// Initial world seed.
     #[arg(long, default_value_t = 12345)]
     pub seed: u64,
-    /// Use Oxidation tectonic elevation at this many blocks per native pixel.
+    /// Coarse elevation conditioning noise (`perlin` or `tectonic`).
+    /// Defaults to `tectonic` when `--tectonic-bpp` is set, otherwise `perlin`.
+    #[arg(long, value_enum)]
+    pub noise: Option<NoiseMode>,
+    /// Enable tectonic elevation at this many horizontal blocks per native 30 m pixel.
     #[arg(long)]
     pub tectonic_bpp: Option<f64>,
+    /// Plains conditioning strength (`0..=100`; `0` disables plains bias).
     #[arg(long, default_value_t = 0)]
     pub plains_bias: u8,
+    /// Enable the pure-Rust `continental-v2` watershed river and lake planner.
+    #[arg(long)]
+    pub rivers: bool,
+    /// Horizontal blocks per native 30 m pixel (used by `--rivers`, overviews, and `--noise tectonic`).
+    #[arg(long, default_value_t = DEFAULT_BPP)]
+    pub bpp: f64,
+    /// Vertical metres per block (used by `--rivers` and overviews).
+    #[arg(long, default_value_t = DEFAULT_VMPB)]
+    pub vmpb: f64,
+    /// Optional disk cache directory for tiles, watershed plans, windows, and overviews.
+    /// Fixes the server seed to `--seed` so cached artifacts stay consistent across restarts.
+    #[arg(long)]
+    pub cache_dir: Option<PathBuf>,
+    /// Run a warm-up terrain tile before accepting HTTP requests.
+    #[arg(long)]
+    pub warmup: bool,
 }
 
 impl Options {
-    pub fn coarse_path(&self) -> PathBuf {
-        self.coarse_weights
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_COARSE))
+    pub fn resolve_weights(&self, top_weights: Option<&Path>) -> Result<(PathBuf, PathBuf, PathBuf)> {
+        let model_dir = self.model_dir.as_deref();
+
+        let decoder = if let Some(p) = self.decoder_weights.as_deref().or(top_weights) {
+            p.to_path_buf()
+        } else if let Some(env_p) = std::env::var_os("OXI_DECODER_WEIGHTS").filter(|v| !v.is_empty())
+        {
+            PathBuf::from(env_p)
+        } else if let Some(dir) = model_dir {
+            first_existing(
+                dir,
+                &[
+                    "proposed.safetensors",
+                    "decoder.safetensors",
+                    "decoder_model/diffusion_pytorch_model.safetensors",
+                    "model-30m/decoder_model/diffusion_pytorch_model.safetensors",
+                ],
+            )
+            .with_context(|| {
+                format!(
+                    "no decoder weights found in {} (expected proposed.safetensors or decoder.safetensors); \
+                     pass --weights or --decoder-weights",
+                    dir.display()
+                )
+            })?
+        } else if Path::new("proposed.safetensors").is_file() {
+            PathBuf::from("proposed.safetensors")
+        } else {
+            bail!(
+                "missing decoder weights: pass --weights PATH, --decoder-weights PATH, or --model-dir DIR"
+            );
+        };
+
+        let coarse = if let Some(p) = &self.coarse_weights {
+            p.clone()
+        } else if let Some(env_p) = std::env::var_os("OXI_COARSE_WEIGHTS").filter(|v| !v.is_empty())
+        {
+            PathBuf::from(env_p)
+        } else if let Some(dir) = model_dir {
+            first_existing(
+                dir,
+                &[
+                    "coarse.safetensors",
+                    "coarse_model/diffusion_pytorch_model.safetensors",
+                    "model-30m/coarse_model/diffusion_pytorch_model.safetensors",
+                ],
+            )
+            .unwrap_or_else(|| dir.join("coarse.safetensors"))
+        } else if Path::new("coarse.safetensors").is_file() {
+            PathBuf::from("coarse.safetensors")
+        } else {
+            PathBuf::from(DEFAULT_COARSE)
+        };
+
+        let base = if let Some(p) = &self.base_weights {
+            p.clone()
+        } else if let Some(env_p) = std::env::var_os("OXI_BASE_WEIGHTS").filter(|v| !v.is_empty())
+        {
+            PathBuf::from(env_p)
+        } else if let Some(dir) = model_dir {
+            first_existing(
+                dir,
+                &[
+                    "base.safetensors",
+                    "96L2.safetensors",
+                    "64L2.safetensors",
+                    "base_model/diffusion_pytorch_model.safetensors",
+                    "model-30m/base_model/diffusion_pytorch_model.safetensors",
+                ],
+            )
+            .unwrap_or_else(|| dir.join("base.safetensors"))
+        } else {
+            resolve_base_weights(None)
+        };
+
+        Ok((decoder, coarse, base))
+    }
+
+    pub fn resolve_noise(&self) -> Result<(&'static str, Option<f64>)> {
+        ensure!(
+            self.bpp.is_finite() && self.bpp > 0.0,
+            "--bpp must be finite and > 0"
+        );
+        ensure!(
+            self.vmpb.is_finite() && self.vmpb > 0.0,
+            "--vmpb must be finite and > 0"
+        );
+        ensure!(self.plains_bias <= 100, "--plains-bias must be in 0..=100");
+        if let Some(t) = self.tectonic_bpp {
+            ensure!(t.is_finite() && t > 0.0, "--tectonic-bpp must be finite and > 0");
+        }
+        match self.noise {
+            Some(NoiseMode::Perlin) => {
+                ensure!(
+                    self.tectonic_bpp.is_none(),
+                    "--noise perlin cannot be combined with --tectonic-bpp"
+                );
+                Ok(("perlin", None))
+            }
+            Some(NoiseMode::Tectonic) => Ok(("tectonic", Some(self.tectonic_bpp.unwrap_or(self.bpp)))),
+            None => match self.tectonic_bpp {
+                Some(bpp) => Ok(("tectonic", Some(bpp))),
+                None => Ok(("perlin", None)),
+            },
+        }
     }
 }
 
@@ -343,11 +489,18 @@ impl NativeServer {
                 json!({"error": "diffusion rivers require the native pixel scale"}),
             ));
         }
-        if q.seed.is_some() {
-            return RouteResult::Reply(json_reply(
-                400,
-                json!({"error": "the managed river worker has a fixed seed"}),
-            ));
+        if let Some(req_seed) = q.seed
+            && req_seed != self.seed
+        {
+            if self.fixed_seed {
+                return RouteResult::Reply(json_reply(
+                    400,
+                    json!({"error": "this river server has a fixed seed"}),
+                ));
+            }
+            self.seed = req_seed;
+            self.world.change_seed(req_seed);
+            self.overviews.clear();
         }
         if q.pregen && self.tile_cache.is_none() {
             return RouteResult::Reply(json_reply(
@@ -642,6 +795,27 @@ fn handle_http_request(
         }
         let (path, raw) = url.split_once('?').unwrap_or((url.as_str(), ""));
         match path {
+            "/" => {
+                let info = snapshot.read().ok().map(|s| {
+                    json!({
+                        "name": "oxi-runner",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "status": "ok",
+                        "seed": s.seed,
+                        "noise": s.noise,
+                        "plains_bias": s.plains_bias,
+                        "rivers": has_rivers,
+                        "blocks_per_pixel": s.bpp,
+                        "vertical_mpb": s.vmpb,
+                        "busy": s.busy,
+                        "endpoints": ["/health", "/terrain", "/map/domains", "/map/overview"],
+                    })
+                });
+                json_reply(
+                    200,
+                    info.unwrap_or_else(|| json!({"name": "oxi-runner", "status": "ok"})),
+                )
+            }
             "/health" => {
                 let busy = snapshot.read().ok().and_then(|s| s.busy.clone());
                 json_reply(200, json!({"status": "ok", "busy": busy}))
@@ -946,14 +1120,25 @@ fn build_world(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn serve(
     opts: Options,
     decoder: Decoder,
     coarse: Coarse,
     base: BaseModel,
+    decoder_path: &Path,
+    coarse_path: &Path,
+    base_path: &Path,
     backend: Backend,
+    precision: Precision,
 ) -> Result<()> {
     let is_cuda = !matches!(backend, Backend::Cpu);
+    let device_str = if is_cuda { "cuda" } else { "cpu" };
+    let dtype_str = match precision {
+        Precision::Fp16 => "fp16",
+        Precision::Fp32 => "fp32",
+    };
+    let (noise_str, tectonic_bpp) = opts.resolve_noise()?;
     let latent_batch = opts.latent_batch.unwrap_or(if is_cuda { 16 } else { 4 });
     let decoder_batch = opts.decoder_batch.unwrap_or(if is_cuda { 2 } else { 1 });
     let default_floor = if is_cuda { 512 } else { 256 };
@@ -961,47 +1146,115 @@ pub fn serve(
         Some(explicit) => (explicit.clamp(64, 32768), None),
         None => (default_floor, Some(AUTO_CACHE_MAX_MB)),
     };
-    let world = build_world(
+    let mut world = build_world(
         decoder,
         coarse,
         base,
         backend,
         opts.seed,
-        opts.tectonic_bpp,
+        tectonic_bpp,
         opts.plains_bias,
         latent_batch,
         decoder_batch,
         cache_mb,
         cache_max_mb,
     )?;
-    let noise = if opts.tectonic_bpp.is_some() {
-        "tectonic".to_owned()
+
+    let bpp_val = tectonic_bpp.unwrap_or(opts.bpp);
+    let vmpb_val = opts.vmpb;
+    let has_rivers = opts.rivers;
+    let fixed_seed = opts.cache_dir.is_some();
+
+    let mut tile_cache = if let Some(cache_root) = &opts.cache_dir {
+        let recipe_hash = weights_recipe(decoder_path, coarse_path, base_path)?;
+        let planner_fingerprint = format!("{:x}", Sha256::digest(PLANNER_FINGERPRINT_TAG));
+        let mut tc = TileCache::new(CacheSpec {
+            root: cache_root.clone(),
+            seed: opts.seed,
+            model: "standalone".to_owned(),
+            scale: 1,
+            bpp_str: bpp_val.to_string(),
+            vmpb_str: vmpb_val.to_string(),
+            device: device_str.to_owned(),
+            dtype: dtype_str.to_owned(),
+            noise: noise_str.to_owned(),
+            plains_bias: opts.plains_bias,
+            recipe_hash,
+            planner_fingerprint,
+            settings: collect_env_settings(),
+        });
+        if has_rivers {
+            tc.ensure_manifest(false)?;
+        }
+        world.set_window_disk_dir(tc.windows_dir());
+        if let Some(name) = tc.dir().file_name().and_then(|s| s.to_str()) {
+            eprintln!("Terrain cache recipe: {name} ({})", tc.dir().display());
+        }
+        has_rivers.then_some(tc)
     } else {
-        "perlin".to_owned()
+        None
     };
+
+    let plan_dir = tile_cache.as_ref().map(|c| c.plan_dir().to_path_buf());
+    let overview_dir = tile_cache.as_ref().map(|c| c.overview_dir());
+    let ws_settings = WatershedSettings::from_env(bpp_val, vmpb_val);
+    let density = ws_settings.source_density;
+    let rivers = has_rivers.then(|| WatershedEngine::new(ws_settings, plan_dir.clone()));
+
     let snapshot = MapSnapshot::new(
         opts.seed,
-        false,
-        noise,
+        has_rivers,
+        noise_str.to_owned(),
         opts.plains_bias,
-        30.0 / 11.0,
-        5.5,
-        0.5,
-        None,
-        None,
+        bpp_val,
+        vmpb_val,
+        density,
+        plan_dir,
+        overview_dir,
     );
-    let handler = NativeServer {
+    let mut handler = NativeServer {
         world,
         seed: opts.seed,
-        fixed_seed: false,
+        fixed_seed,
         overviews: OverviewCache::new(),
-        rivers: None,
+        rivers,
         tile_cache: None,
     };
-    let server = Server::http(("0.0.0.0", opts.port)).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    if opts.warmup {
+        let size = if is_cuda { 256 } else { 32 };
+        eprintln!("worldgen: {device_str} warm-up: {size}x{size}");
+        let warm_q = TerrainQuery {
+            i1: 0,
+            j1: 0,
+            i2: size,
+            j2: size,
+            scale: 1,
+            seed: None,
+            pregen: false,
+            warmup: true,
+        };
+        let warm_bytes = handler.encode_plain_terrain(&warm_q)?;
+        let warm_px = (size as usize) * (size as usize);
+        ensure!(
+            valid_tile_size(warm_bytes.len(), warm_px, false, false),
+            "{device_str} warm-up returned an unexpected terrain tile size ({} bytes)",
+            warm_bytes.len()
+        );
+    }
+
+    if let Some(cache) = tile_cache.take() {
+        handler.tile_cache = Some(cache);
+    }
+
+    let server =
+        Server::http((opts.host.as_str(), opts.port)).map_err(|e| anyhow::anyhow!("{e}"))?;
     eprintln!(
-        "listening on {} (Rust/Burn Coarse + Base + Decoder)",
-        server.server_addr()
+        "listening on {} (Rust/Burn 30m: Coarse + Base + Decoder, noise={}, rivers={}, seed={})",
+        server.server_addr(),
+        noise_str,
+        if has_rivers { "continental-v2" } else { "off" },
+        opts.seed,
     );
     run_concurrent_http_loop(handler, snapshot, server)
 }
@@ -1112,10 +1365,7 @@ pub fn managed(
             std::env::var_os("VS_TERRAIN_DIFFUSION_PREGEN_CACHE").filter(|v| !v.is_empty())
     {
         let recipe_hash = weights_recipe(decoder_path, coarse_path, base_path)?;
-        let planner_fingerprint = format!(
-            "{:x}",
-            Sha256::digest(b"rust-watershed-continental-v2-plan-v3")
-        );
+        let planner_fingerprint = format!("{:x}", Sha256::digest(PLANNER_FINGERPRINT_TAG));
         Some(TileCache::new(CacheSpec {
             root: PathBuf::from(cache_root),
             seed: opts.seed,

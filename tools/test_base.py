@@ -23,7 +23,9 @@ T_STAGE2 = math.atan(0.7)
 
 sys.path.insert(0, str(BASE_EXP))
 sys.path.insert(0, str(DEC_EXP))
-sys.path.insert(0, "/home/main/Oxidation/terrain-diffusion")
+TD_REPO = os.environ.get("TERRAIN_DIFFUSION_DIR")
+if TD_REPO:
+    sys.path.insert(0, TD_REPO)
 
 from models import build_student  # noqa: E402
 import teacher_cuda  # noqa: E402

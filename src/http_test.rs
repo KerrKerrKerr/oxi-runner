@@ -100,3 +100,63 @@ fn api_contract() {
         );
     }
 }
+
+fn default_serve_opts() -> Options {
+    Options {
+        host: "127.0.0.1".into(),
+        port: 8000,
+        model_dir: None,
+        decoder_weights: None,
+        base_weights: None,
+        coarse_weights: None,
+        latent_batch: None,
+        decoder_batch: None,
+        cache_mb: None,
+        seed: 12345,
+        noise: None,
+        tectonic_bpp: None,
+        plains_bias: 0,
+        rivers: false,
+        bpp: DEFAULT_BPP,
+        vmpb: DEFAULT_VMPB,
+        cache_dir: None,
+        warmup: false,
+    }
+}
+
+#[test]
+fn standalone_serve_options_resolve_model_dir_and_noise() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("oxi-serve-opts-{stamp}"));
+    std::fs::create_dir_all(dir.join("coarse_model")).unwrap();
+    std::fs::write(dir.join("proposed.safetensors"), b"").unwrap();
+    std::fs::write(dir.join("96L2.safetensors"), b"").unwrap();
+    std::fs::write(dir.join("coarse_model/diffusion_pytorch_model.safetensors"), b"").unwrap();
+
+    let mut opts = default_serve_opts();
+    opts.model_dir = Some(dir.clone());
+    let (dec, coarse, base) = opts.resolve_weights(None).unwrap();
+    assert_eq!(dec, dir.join("proposed.safetensors"));
+    assert_eq!(base, dir.join("96L2.safetensors"));
+    assert_eq!(coarse, dir.join("coarse_model/diffusion_pytorch_model.safetensors"));
+
+    // Explicit paths override --model-dir.
+    opts.base_weights = Some(PathBuf::from("/custom/base.safetensors"));
+    let (dec2, _, base2) = opts.resolve_weights(Some(Path::new("/custom/dec.safetensors"))).unwrap();
+    assert_eq!(dec2, PathBuf::from("/custom/dec.safetensors"));
+    assert_eq!(base2, PathBuf::from("/custom/base.safetensors"));
+
+    // Noise resolution: default perlin, tectonic via --noise or --tectonic-bpp.
+    assert_eq!(opts.resolve_noise().unwrap(), ("perlin", None));
+    opts.noise = Some(NoiseMode::Tectonic);
+    assert_eq!(opts.resolve_noise().unwrap(), ("tectonic", Some(DEFAULT_BPP)));
+    opts.tectonic_bpp = Some(2.5);
+    assert_eq!(opts.resolve_noise().unwrap(), ("tectonic", Some(2.5)));
+    opts.noise = Some(NoiseMode::Perlin);
+    assert!(opts.resolve_noise().is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

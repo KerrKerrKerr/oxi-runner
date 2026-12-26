@@ -45,6 +45,12 @@ pub struct OverviewCache {
     cache: LruCache<CacheKey, Value>,
 }
 
+impl Default for OverviewCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OverviewCache {
     pub fn new() -> Self {
         Self {

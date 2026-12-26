@@ -3,9 +3,14 @@ name = "oxi-runner"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
+license = "MIT"
+description = "Pure-Rust Burn inference runner, watershed river planner, and HTTP server for Terrain Diffusion 30 m"
+repository = "https://github.com/KerrKerrKerr/oxi-runner"
+readme = "README.md"
 publish = false
 
 [features]
+default = ["http"]
 cuda = ["burn/cuda"]
 tuned = ["cuda", "burn/autotune", "burn/fusion"]
 http = ["dep:tiny_http", "dep:form_urlencoded", "dep:fastnoise-lite", "dep:lru", "dep:rayon", "dep:sha2", "dep:libc"]

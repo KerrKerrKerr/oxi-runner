@@ -173,12 +173,20 @@ pub fn infer_blueprint_plane(
     }
 
     let mut rows_per_plane = rows_per_plane;
-    if let Ok(opts) = std::env::var("OXI_TILES") {
-        let dims = opts.split(',').map(|x| x.parse::<usize>().unwrap()).collect::<Vec<_>>();
+    if let Ok(opts) = std::env::var("OXI_TILES")
+        && let Some(dims) = opts
+            .split(',')
+            .map(|x| x.trim().parse::<usize>().ok())
+            .collect::<Option<Vec<_>>>()
+        && dims.len() >= 3
+        && dims[0] > 0
+        && dims[1] > 0
+        && dims[2] > 0
+    {
         stage_size_m = dims[0];
         partition_shape_n = dims[1].min((problem.n / tile_size.n() as usize).max(1));
         partition_shape_k = dims[2] as u32;
-        rows_per_plane = dims.get(3).copied().unwrap_or(1);
+        rows_per_plane = dims.get(3).copied().filter(|&v| v > 0).unwrap_or(1);
     }
     let tiles_per_partition = PartitionSize::new(
         rows_per_plane as u32,
