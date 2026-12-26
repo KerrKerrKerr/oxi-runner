@@ -70,26 +70,34 @@ cargo build --locked --release --no-default-features
 
 ## Model Weights
 
-`oxi-runner serve` needs three SafeTensors files:
+All three stages are bundled in a single MIT-licensed Hugging Face repository —
+[**BurntSynapse/oxi-terrain-diffusion**](https://huggingface.co/BurntSynapse/oxi-terrain-diffusion):
+
+```bash
+hf download BurntSynapse/oxi-terrain-diffusion --local-dir ./weights
+```
 
 | Stage | Weight File | Source |
 |---|---|---|
-| **Coarse 30 m** | `coarse.safetensors` or `coarse_model/diffusion_pytorch_model.safetensors` | Upstream [`xandergos/terrain-diffusion-30m`](https://huggingface.co/xandergos/terrain-diffusion-30m) (MIT, unmodified) |
-| **Base (Latent)** | `base.safetensors`, `96L2.safetensors`, `64L2.safetensors`, or `base_model/diffusion_pytorch_model.safetensors` | Distilled `64L2` / `96L2` FP16 SafeTensors, or unmodified upstream `xandergos/terrain-diffusion-30m` `base_model` |
-| **Decoder** | `proposed.safetensors` (or `decoder.safetensors`) | Distilled `LowResDecoder` FP32 SafeTensors (3.07M params, 60 `net.*` tensors) |
+| **Coarse 30 m** | `coarse_model/diffusion_pytorch_model.safetensors` (or `coarse.safetensors`) | Upstream [`xandergos/terrain-diffusion-30m`](https://huggingface.co/xandergos/terrain-diffusion-30m) (MIT, unmodified; also bundled in `BurntSynapse/oxi-terrain-diffusion`) |
+| **Base (Latent)** | `96L2.safetensors` *(default)*, `64L2.safetensors` *(faster)*, `base.safetensors`, or upstream `base_model/diffusion_pytorch_model.safetensors` | [`BurntSynapse/oxi-terrain-diffusion`](https://huggingface.co/BurntSynapse/oxi-terrain-diffusion) (distilled FP16), or unmodified upstream `192L3` teacher |
+| **Decoder** | `proposed.safetensors` (or `decoder.safetensors`) | [`BurntSynapse/oxi-terrain-diffusion`](https://huggingface.co/BurntSynapse/oxi-terrain-diffusion) (distilled `LowResDecoder`, FP32, 3.07M params) |
 
-Place them into a single folder (for example `./weights/`) and pass
-`--model-dir ./weights`, or pass each path explicitly with `--weights` /
-`--decoder-weights`, `--base-weights`, and `--coarse-weights` (or env vars
-`OXI_DECODER_WEIGHTS`, `OXI_BASE_WEIGHTS`, `OXI_COARSE_WEIGHTS`).
+Pass `--model-dir ./weights` to auto-discover all three files (selects
+`proposed.safetensors`, `96L2.safetensors`, and
+`coarse_model/diffusion_pytorch_model.safetensors` automatically), or pass each
+path explicitly with `--weights` / `--decoder-weights`, `--base-weights`, and
+`--coarse-weights` (or env vars `OXI_DECODER_WEIGHTS`, `OXI_BASE_WEIGHTS`,
+`OXI_COARSE_WEIGHTS`).
 
 Example `./weights/` layout:
 
 ```text
 weights/
   proposed.safetensors
-  96L2.safetensors                                    # or 64L2.safetensors / base.safetensors
-  coarse_model/diffusion_pytorch_model.safetensors    # or coarse.safetensors
+  96L2.safetensors                                    # default when --base-weights is omitted
+  64L2.safetensors                                    # optional faster/smaller Base checkpoint
+  coarse_model/diffusion_pytorch_model.safetensors
 ```
 
 ---
