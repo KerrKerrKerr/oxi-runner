@@ -64,6 +64,14 @@ impl TileCache {
     pub fn new(spec: CacheSpec) -> Self {
         let backend_id = (spec.device == "cuda").then_some("burn-cubecl-cuda");
         let mut h = Sha256::new();
+        // The same portable executable can pick different FP32 reduction
+        // orders on two hosts. Keep their cached tiles and plans separate.
+        if spec.device == "cpu" {
+            h.update(format!(
+                "decoder={:?}",
+                oxi_runner::decoder::CpuKernel::preferred()
+            ));
+        }
         let sig_input = json!({
             "tile_format": "terrain-tile-v2",
             "model": spec.model,

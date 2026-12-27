@@ -1,4 +1,7 @@
-//! LowResDecoder("proposed"), PyTorch OIHW weights and NCHW activations.
+//! LowResDecoder("proposed"). Public tensors are NCHW; Flex FP32 runs
+//! channels-last internally and the device tensor path stays on the GPU.
+mod cpu;
+
 use crate::{Stage, file};
 use anyhow::{Context, Result, ensure};
 use burn::tensor::{
@@ -48,16 +51,44 @@ impl Conv {
     }
 }
 
-struct Level {
-    blocks: Vec<(Conv, Conv)>,
-    expand: Conv,
+struct Level<C> {
+    blocks: Vec<(C, C)>,
+    expand: C,
+}
+
+struct Network<C> {
+    stem: C,
+    levels: Vec<Level<C>>,
+}
+
+enum Model {
+    Cpu(Network<cpu::Conv>),
+    Tensor(Network<Conv>),
+}
+
+/// Only `bench` overrides the production choice, so all three measurements
+/// can use the same executable, weights and input tensors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CpuKernel {
+    Generic,
+    Matmul,
+    Direct,
+}
+
+impl CpuKernel {
+    pub fn preferred() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return Self::Direct;
+        }
+        Self::Matmul
+    }
 }
 
 pub struct Decoder {
     device: Device,
     dtype: FloatDType,
-    stem: Conv,
-    levels: Vec<Level>,
+    model: Model,
 }
 
 fn pack(x: Tensor<4>) -> Tensor<4> {
@@ -74,22 +105,15 @@ fn expand(x: Tensor<4>) -> Tensor<4> {
         .reshape([b, c / 4, h * 2, w * 2])
 }
 
-impl Decoder {
-    pub fn load(path: &Path, device: Device, dtype: FloatDType) -> Result<Self> {
-        let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
-        let file = SafeTensors::deserialize(&bytes)?;
-        ensure!(
-            file.len() == 60,
-            "expected exactly 60 Proposed weights and biases"
-        );
-        let conv = |prefix: &str, cin, cout| -> Result<Conv> {
-            let shape = [cout, cin, 3, 3];
-            let w = file::floats(&file, &format!("{prefix}.weight"), &shape)?;
-            let b = file::floats(&file, &format!("{prefix}.bias"), &[cout])?;
-            Ok(Conv {
-                weight: Tensor::<4>::from_data(TensorData::new(w, shape), &device).cast(dtype),
-                bias: Tensor::<1>::from_data(TensorData::new(b, [cout]), &device).cast(dtype),
-            })
+impl<C> Network<C> {
+    fn load(
+        file: &SafeTensors<'_>,
+        make: impl Fn(Vec<f32>, Vec<f32>, usize, usize) -> C,
+    ) -> Result<Self> {
+        let conv = |prefix: &str, cin, cout| -> Result<C> {
+            let w = file::floats(file, &format!("{prefix}.weight"), &[cout, cin, 3, 3])?;
+            let b = file::floats(file, &format!("{prefix}.bias"), &[cout])?;
+            Ok(make(w, b, cin, cout))
         };
         let stem = conv("net.0", 68, 128)?;
         let mut levels = Vec::new();
@@ -107,11 +131,55 @@ impl Decoder {
                 expand: conv(&format!("net.{}.0", i + 1), width, out * 4)?,
             });
         }
+        Ok(Self { stem, levels })
+    }
+}
+
+impl Decoder {
+    pub fn load(path: &Path, device: Device, dtype: FloatDType) -> Result<Self> {
+        let kernel =
+            (device == Device::flex() && dtype == FloatDType::F32).then(CpuKernel::preferred);
+        Self::load_model(path, device, dtype, kernel)
+    }
+
+    pub fn load_cpu(path: &Path, kernel: CpuKernel) -> Result<Self> {
+        ensure!(
+            kernel != CpuKernel::Direct || CpuKernel::preferred() == kernel,
+            "direct convolution requires x86-64 AVX2 and FMA"
+        );
+        Self::load_model(path, Device::flex(), FloatDType::F32, Some(kernel))
+    }
+
+    fn load_model(
+        path: &Path,
+        device: Device,
+        dtype: FloatDType,
+        kernel: Option<CpuKernel>,
+    ) -> Result<Self> {
+        let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
+        let file = SafeTensors::deserialize(&bytes)?;
+        ensure!(
+            file.len() == 60,
+            "expected exactly 60 Proposed weights and biases"
+        );
+        let model = match kernel {
+            Some(kernel @ (CpuKernel::Matmul | CpuKernel::Direct)) => {
+                Model::Cpu(Network::load(&file, |w, b, cin, cout| {
+                    cpu::Conv::new(w, b, cin, cout, kernel)
+                })?)
+            }
+            Some(CpuKernel::Generic) | None => {
+                Model::Tensor(Network::load(&file, |w, b, cin, cout| Conv {
+                    weight: Tensor::<4>::from_data(TensorData::new(w, [cout, cin, 3, 3]), &device)
+                        .cast(dtype),
+                    bias: Tensor::<1>::from_data(TensorData::new(b, [cout]), &device).cast(dtype),
+                })?)
+            }
+        };
         Ok(Self {
             device,
             dtype,
-            stem,
-            levels,
+            model,
         })
     }
 
@@ -150,19 +218,25 @@ impl Stage for Decoder {
     fn forward(&self, input: Inputs) -> Result<Tensor<4>> {
         let batch = input.z.dims()[0];
         ensure!(
-            input.z.device() == self.device && input.z.dtype() == self.stem.weight.dtype(),
+            input.z.device() == self.device && input.z.dtype() == self.dtype.into(),
             "decoder input device or precision mismatch"
         );
-        let mut x = self
-            .stem
-            .apply(Tensor::cat(vec![input.z, pack(input.noise)], 1));
-        for level in &self.levels {
-            for (a, b) in &level.blocks {
-                let residual = b.apply(silu(a.apply(x.clone())));
-                x = x + residual * 0.2;
+        let x = match &self.model {
+            Model::Cpu(net) => net.forward_cpu(input)?,
+            Model::Tensor(net) => {
+                let mut x = net
+                    .stem
+                    .apply(Tensor::cat(vec![input.z, pack(input.noise)], 1));
+                for level in &net.levels {
+                    for (a, b) in &level.blocks {
+                        let residual = b.apply(silu(a.apply(x.clone())));
+                        x = x + residual * 0.2;
+                    }
+                    x = expand(level.expand.apply(x));
+                }
+                x
             }
-            x = expand(level.expand.apply(x));
-        }
+        };
         ensure!(
             x.dims() == [batch, 1, 512, 512],
             "incorrect decoder output shape"

@@ -26,7 +26,8 @@ script over HTTP, or in `managed` mode by
     distilled checkpoints (`64L2`, `96L2`, `128L3`, `192L1`) as well as the
     unmodified upstream `192L3` teacher checkpoint.
   - **Decoder `LowResDecoder`** (`src/decoder.rs`): distilled single-pass
-    512×512 residual decoder (`proposed.safetensors`).
+    512×512 residual decoder (`proposed.safetensors`), with a
+    [direct CPU convolution kernel](#cpu-decoder) on x86-64 AVX2/FMA.
 - **Full 30 m terrain pipeline (`src/pipeline/`):** absolute-coordinate tiled
   Gaussian noise (PCG + Marsaglia), Perlin or tectonic-plate elevation
   conditioning, synthetic climate, plains bias, multi-layer window LRU with
@@ -340,9 +341,90 @@ oxi-runner [--weights PATH] [--device cpu|cuda] [--dtype fp32|fp16] <COMMAND>
 | `base` | Run or benchmark a standalone Base (`EDMUnet2D`) forward pass (`--graph`, `--warmup`, `--runs`, `--output`). |
 | `coarse` | Run or benchmark 20-step Coarse sampling from SafeTensors inputs (`--graph`, `--batch`, `--warmup`, `--runs`, `--output`). |
 | `decode` | Decode one or more `[1,4,64,64]` + `[1,1,512,512]` SafeTensors windows into `[B,1,512,512]` residuals. |
-| `bench` | Benchmark synchronized Decoder forward passes with optional CUDA Graph replay (`--graph`, `--warmup`, `--runs`). |
+| `bench` | Benchmark synchronized Decoder forward passes (`--warmup`, `--runs`), compare CPU kernels (`--cpu-kernel`) or replay a CUDA Graph (`--graph`). |
 
 Run `oxi-runner <subcommand> --help` for all options.
+
+---
+
+## CPU Decoder
+
+`decode`, `serve`, `managed` and `bench` automatically select the
+[direct kernel](src/decoder/cpu/direct.rs) on x86-64 with AVX2 and FMA.
+Other CPUs use the Coarse/Base `im2col` + Flex matrix multiplication path.
+The CPU kernel choice participates in the tile and plan cache signature.
+CUDA still uses the original Burn tensor path.
+
+All 30 convolutions have 3×3 filters, stride one and one pixel of zero
+padding. The [FP32 implementation](src/decoder/cpu.rs) keeps each pixel's
+channels together through all three upsampling levels, packs weights once at
+load, and adds bias during activation, residual addition or pixel shuffle
+where possible. The direct kernel processes six adjacent pixels and up to
+16 output channels together. It reuses each group of weights across those
+pixels and splits the dot products into strips containing at most 24 KiB of
+weights. Rayon distributes whole output rows across threads.
+
+Burn Flex 0.22.1's generic `conv2d` already uses tiled matrix multiplication.
+It also converts each input layout, repacks each filter and copies overlapping
+3×3 neighborhoods into temporary matrices. Across one 512×512 window the
+input features total 103.06 MiB, so those matrices contain 927.56 MiB of
+FP32 values. Direct convolution reads the neighborhoods from one reusable
+buffer with a zero border (106.80 MiB filled across all layers). These are
+logical buffer sizes summed over the pass; peak RSS and physical memory
+traffic are different quantities.
+
+### Measurements
+
+On a Xeon E5-2682 v4 (16 cores, 32 logical CPUs), the
+[pinned comparison](results/decoder-cpu.json) used one native release build
+with `cuda,tuned` enabled, `--device cpu`, FP32 and ten timed forwards per
+case. At eight threads, batch one, median latency went from **499.45 ms**
+with generic Flex to **470.35 ms** with the channels-last matrix path and
+**121.75 ms** with the direct kernel (4.10×, 8.21 windows/s). The two
+channels-last paths share the input, activation, residual and upsampling code.
+Switching just their convolution implementation accounted for 349 of the
+378 ms saved. Peak process RSS went from 132.9 MiB to 102.6 MiB versus
+generic. Packing weights at startup added about 9 ms to model initialization.
+
+The fastest measured batch-one setting was 16 threads (79.80 ms); 32 took
+88.22 ms. With [normal OS scheduling](results/decoder-cpu-unpinned.json),
+eight threads took 626.17 ms for generic Flex and 128.66 ms for direct
+(4.87×). The direct and matrix paths matched the generic reference bytes
+for all measured thread counts and the two-window batch on this host.
+Other processors and GEMM implementations may use different FP32 reduction
+orders.
+
+A separate cold HTTP replay compared the pre-change binary (`dc5916c`) and
+the new build on CPUs 0–7. All four response bodies matched byte for byte.
+Six Decoder evaluations took 3.000 s and 0.785 s respectively. Total server
+time over the four requests fell from 39.05 s to 36.96 s (5.4%); Coarse
+and Base dominated the first request. This was one replay with rivers off.
+To repeat it, use fresh cache directories, `serve --seed 3418907665
+--tectonic-bpp 2.727272727272727 --plains-bias 50`, Base 64L2 batch four
+and Decoder batch one. Request `/terrain` at `scale=1` with `i1=187646`,
+`i2=187906`, `j1` successively 187646, 187902, 188158, 187646 and `j2=j1+260`.
+
+### Reproduce the comparison
+
+The [Linux benchmark](tools/bench_decoder_cpu.py) uses Python 3.11+ with
+the standard library. Each `threads:batch` case uses identical seeded
+Gaussian inputs for `bench --cpu-kernel generic` (original Flex), `matmul`
+(channels-last with the same bias and shuffle code as direct), and the
+production default. `--cpu-kernel direct` explicitly requires AVX2/FMA.
+Only `bench` accepts overrides. Each sweep starts fresh processes and
+discards the first forward pass; the second sweep reverses the order.
+The script checks each process's final output against the generic reference
+and reports peak process RSS, initialization and forward times separately.
+It pins each case to the first N allowed logical CPUs; use `--unpin` to
+inherit the normal scheduler affinity.
+
+```bash
+# CPU-only build from the Building section, or pass --exe for another binary.
+python3 tools/bench_decoder_cpu.py --weights ../proposed.safetensors \
+  1:1 4:1 8:1 16:1 32:1 8:2 > target/decoder-cpu.json
+python3 tools/bench_decoder_cpu.py --weights ../proposed.safetensors \
+  --unpin 8:1 > target/decoder-cpu-unpinned.json
+```
 
 ---
 

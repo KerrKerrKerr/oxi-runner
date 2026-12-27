@@ -1,7 +1,13 @@
 use anyhow::{Context, Result, ensure};
 use burn::tensor::{Device, FloatDType};
 use clap::{Parser, Subcommand, ValueEnum};
-use oxi_runner::{Stage, base::BaseModel, coarse::Coarse, decoder::Decoder, file};
+use oxi_runner::{
+    Stage,
+    base::BaseModel,
+    coarse::Coarse,
+    decoder::{CpuKernel, Decoder},
+    file,
+};
 use safetensors::SafeTensors;
 use serde_json::json;
 use std::{path::PathBuf, time::Instant};
@@ -85,6 +91,9 @@ enum Mode {
     },
     /// Time complete synchronized forward passes with device-resident data.
     Bench {
+        /// Compare the original Flex conv2d, channels-last matmul, or direct AVX2/FMA.
+        #[arg(long, value_enum)]
+        cpu_kernel: Option<CpuKernel>,
         /// Replay a captured CUDA graph on the same fixed device buffers.
         #[arg(long)]
         graph: bool,
@@ -133,7 +142,7 @@ fn main() -> Result<()> {
         Precision::Fp32 => FloatDType::F32,
         Precision::Fp16 => FloatDType::F16,
     };
-    let (paths, output, warmup, runs, graph) = match args.command {
+    let (paths, output, warmup, runs, graph, cpu_kernel) = match args.command {
         Mode::Base {
             input,
             output,
@@ -357,8 +366,9 @@ fn main() -> Result<()> {
             );
             return Ok(());
         }
-        Mode::Decode { inputs, output } => (inputs, Some(output), 0, 0, false),
+        Mode::Decode { inputs, output } => (inputs, Some(output), 0, 0, false, None),
         Mode::Bench {
+            cpu_kernel,
             inputs,
             output,
             warmup,
@@ -370,7 +380,11 @@ fn main() -> Result<()> {
                 !graph || !matches!(args.device, Backend::Cpu),
                 "graph requires CUDA"
             );
-            (inputs, output, warmup, runs, graph)
+            ensure!(
+                cpu_kernel.is_none() || matches!(args.device, Backend::Cpu),
+                "--cpu-kernel requires --device cpu"
+            );
+            (inputs, output, warmup, runs, graph, cpu_kernel)
         }
         #[cfg(feature = "http")]
         Mode::Serve(opts) => {
@@ -415,7 +429,10 @@ fn main() -> Result<()> {
     };
 
     let weights = require_weights(args.weights)?;
-    let model = Decoder::load(&weights, device.clone(), dtype)?;
+    let model = match cpu_kernel {
+        Some(kernel) => Decoder::load_cpu(&weights, kernel)?,
+        None => Decoder::load(&weights, device.clone(), dtype)?,
+    };
     model.sync()?;
     let init_ms = elapsed(started);
     let batch = paths.len();
@@ -483,9 +500,13 @@ fn main() -> Result<()> {
         sorted.sort_by(f64::total_cmp);
         let p50 = (sorted[(runs - 1) / 2] + sorted[runs / 2]) / 2.;
         let p95 = sorted[(95 * runs).div_ceil(100) - 1];
+        let kernel = matches!(args.device, Backend::Cpu).then(|| {
+            format!("{:?}", cpu_kernel.unwrap_or_else(CpuKernel::preferred)).to_lowercase()
+        });
         println!(
             "{}",
             json!({"backend":"burn","device":format!("{:?}",args.device),"graph":graph,
+            "cpu_kernel":kernel,
             "dtype":format!("{:?}",args.dtype).to_lowercase(),"batch":batch,"warmup":warmup,
             "init_ms":init_ms,"first_ms":first_ms,"times_ms":times,"p50_ms":p50,"p95_ms":p95,
             "windows_per_s":1000.*batch as f64/p50,"errors":errors})
