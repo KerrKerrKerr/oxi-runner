@@ -1067,6 +1067,7 @@ impl WatershedEngine {
         let step_cap = settings.step_cap();
 
         let mut domain = WatershedDomain {
+            profile: Default::default(),
             world,
             tiles: &mut self.decoded,
             origin,
@@ -1088,8 +1089,15 @@ impl WatershedEngine {
         let mut outlets: HashMap<(i32, i32), Vec<(usize, usize)>> = HashMap::new();
         let psize = PATCH_PX as usize;
 
+        let before_routes = domain.world.cache_stats();
+        let before_tiles = domain.tiles.stats();
+        let before_counts = domain.world.counts;
+        let before_time = domain.world.timings();
         let t_routes = Instant::now();
+        let mut rejected = 0;
+        let mut rejected_wall = std::time::Duration::ZERO;
         for (idx, sketch) in sketches.iter().enumerate() {
+            let started = Instant::now();
             progress.phase(
                 "decoding routes",
                 &format!("{}/{}", idx + 1, sketches.len()),
@@ -1159,6 +1167,7 @@ impl WatershedEngine {
                 Ok((refined, route, contact_pos))
             })();
 
+            domain.tiles.check()?;
             match attempt {
                 Ok((refined, route, contact_pos)) => {
                     let c0 = route.cells[0];
@@ -1209,12 +1218,30 @@ impl WatershedEngine {
                 }
                 Err(exc) => {
                     rec.reason = Some(exc.message);
+                    rejected += 1;
+                    rejected_wall += started.elapsed();
                 }
             }
             records.push(rec);
         }
 
-        water_log.route_decode += t_routes.elapsed();
+        let route_wall = t_routes.elapsed();
+        water_log.route_decode += route_wall;
+        eprintln!(
+            "worldgen: routes {} rejected={}/{} ({:.1}ms inclusive)",
+            domain.profile.summary(route_wall), rejected, records.len(), rejected_wall.as_secs_f64() * 1e3,
+        );
+        let counts = std::array::from_fn(|i| domain.world.counts[i] - before_counts[i]);
+        let cache = domain.world.cache_stats().since(&before_routes);
+        let (tiles, bytes) = domain.tiles.stats();
+        let tiles = tiles.since(&before_tiles.0);
+        eprintln!(
+            "worldgen: route pipeline {} {} elevation_tiles(new={},ram={},disk={},evict={},spill={:.1}MiB)",
+            domain.world.timings().summary(&before_time, counts),
+            cache.decoder_summary(counts[2]),
+            tiles.misses, tiles.hits - tiles.disk_hits, tiles.disk_hits, tiles.evictions,
+            (bytes - before_tiles.1) as f64 / 1048576.0,
+        );
         compute_orders(&mut records, &contacts);
         progress.phase("surveying closed basins", "", domain.world);
         let t_closed = Instant::now();
@@ -1232,6 +1259,7 @@ impl WatershedEngine {
             quota / 4,
             step_cap,
         );
+        domain.tiles.check()?;
         all_lakes.extend(closed);
         graph.record_lakes(&all_lakes);
         water_log.closed_lakes += t_closed.elapsed();
@@ -1444,7 +1472,6 @@ impl WatershedEngine {
         bounds: Bounds,
         water_log: &mut WaterSimTimings,
     ) -> Result<Vec<Arc<ContinentPlan>>> {
-        self.reset_for_seed(seed);
         let halo = 3 * COARSE_PX + (322.0 / self.settings.blocks_per_pixel).ceil() as i32 + 1;
         let mut found: HashMap<(i32, i32), Arc<ContinentPlan>> = HashMap::new();
         let vmpb = self.settings.vertical_mpb as f32;
@@ -1498,6 +1525,8 @@ impl WatershedEngine {
         let rect = Rect::checked(i1, j1, i2, j2)?;
         let bounds = Bounds::new(i1, j1, i2, j2);
         let mut water_log = WaterSimTimings::default();
+        self.reset_for_seed(seed);
+        let (prev_tiles, prev_bytes) = self.decoded.stats();
 
         let t_plans = Instant::now();
         let plans = self.plans_for(world, seed, bounds, &mut water_log)?;
@@ -1506,6 +1535,9 @@ impl WatershedEngine {
 
         let t_dec = Instant::now();
         let mut elev_data = self.decoded.elevation(world, bounds)?;
+        let (tiles, bytes) = self.decoded.stats();
+        water_log.tiles = tiles.since(&prev_tiles);
+        water_log.tile_spill_bytes = bytes - prev_bytes;
         water_log.decoded_elev = t_dec.elapsed();
 
         let pixels = rect.h * rect.w;

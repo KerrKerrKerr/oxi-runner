@@ -41,6 +41,11 @@ pub struct CacheStats {
     pub bytes: usize,
     pub limit_bytes: usize,
     pub entries: usize,
+    pub decoder_unique: u64,
+    pub decoder_padding: u64,
+    pub noise: LayerCacheStats,
+    pub noise_spill_bytes: u64,
+    pub spill_bytes: u64,
 }
 
 impl CacheStats {
@@ -55,6 +60,11 @@ impl CacheStats {
             bytes: self.bytes,
             limit_bytes: self.limit_bytes,
             entries: self.entries,
+            decoder_unique: self.decoder_unique.saturating_sub(prev.decoder_unique),
+            decoder_padding: self.decoder_padding.saturating_sub(prev.decoder_padding),
+            noise: self.noise.since(&prev.noise),
+            noise_spill_bytes: self.noise_spill_bytes.saturating_sub(prev.noise_spill_bytes),
+            spill_bytes: self.spill_bytes.saturating_sub(prev.spill_bytes),
         }
     }
 
@@ -66,7 +76,27 @@ impl CacheStats {
     }
 
     pub fn total_disk_hits(&self) -> u64 {
-        self.coarse.disk_hits + self.latent.disk_hits
+        self.coarse.disk_hits + self.init.disk_hits + self.latent.disk_hits + self.residual.disk_hits
+    }
+
+    pub fn decoder_summary(&self, evaluations: u64) -> String {
+        let r = self.residual;
+        format!(
+            "decoder_keys(new={},repeat={},pad={},ram={},disk={},evict={}) window_spill={:.1}MiB \
+             noise_tiles(new={},ram={},disk={},evict={},spill={:.1}MiB)",
+            self.decoder_unique,
+            evaluations.saturating_sub(self.decoder_unique),
+            self.decoder_padding,
+            r.hits.saturating_sub(r.disk_hits),
+            r.disk_hits,
+            r.evictions,
+            mib(self.spill_bytes as usize),
+            self.noise.misses,
+            self.noise.hits.saturating_sub(self.noise.disk_hits),
+            self.noise.disk_hits,
+            self.noise.evictions,
+            mib(self.noise_spill_bytes as usize),
+        )
     }
 }
 
@@ -90,6 +120,8 @@ pub struct WaterSimTimings {
     pub continents_touched: usize,
     pub continents_surveyed: usize,
     pub lakes_projected: usize,
+    pub tiles: LayerCacheStats,
+    pub tile_spill_bytes: u64,
 }
 
 impl WaterSimTimings {
@@ -144,6 +176,12 @@ impl WaterSimTimings {
                 out.push(']');
             }
         }
+        let t = self.tiles;
+        out.push_str(&format!(
+            " elevation_tiles(new={},ram={},disk={},evict={},spill={:.1}MiB)",
+            t.misses, t.hits.saturating_sub(t.disk_hits), t.disk_hits, t.evictions,
+            mib(self.tile_spill_bytes as usize)
+        ));
         out
     }
 }
@@ -217,7 +255,7 @@ impl TileRequestLog {
              coarse={:.1}ms(win={},hit/miss={}/{}) \
              latent={:.1}ms(win={},base={:.1}ms,noise={:.1}ms,cond={:.1}ms,hit/miss={}/{}) \
              decode={:.1}ms(win={},model={:.1}ms,noise={:.1}ms,stitch={:.1}ms,elev={:.1}ms,hit/miss={}/{}) \
-             climate={:.1}ms cache={:.1}/{:.1}MiB{}{}{}",
+             climate={:.1}ms cache={:.1}/{:.1}MiB{}{}{} {}",
             self.req_id,
             ep,
             i1,
@@ -256,6 +294,7 @@ impl TileRequestLog {
             evict_note,
             disk_note,
             water_part,
+            c.decoder_summary(self.windows_delta[2]),
         )
     }
 }
@@ -439,6 +478,7 @@ mod tests {
             bytes: 1024,
             limit_bytes: 4096,
             entries: 10,
+            ..Default::default()
         };
         let curr = CacheStats {
             coarse: LayerCacheStats {
@@ -472,6 +512,7 @@ mod tests {
             bytes: 2048,
             limit_bytes: 4096,
             entries: 12,
+            ..Default::default()
         };
         let delta = curr.since(&prev);
         assert_eq!(delta.coarse.hits, 5);
@@ -537,6 +578,13 @@ mod tests {
             continents_touched: 2,
             continents_surveyed: 1,
             lakes_projected: 3,
+            tiles: LayerCacheStats {
+                hits: 17,
+                disk_hits: 6,
+                misses: 3,
+                ..Default::default()
+            },
+            tile_spill_bytes: 3 << 20,
         };
         assert_eq!(water.total_watershed_overhead(), ms_dur(585));
 
@@ -594,11 +642,18 @@ mod tests {
                     misses: 4,
                     puts: 4,
                     evictions: 0,
-                    ..Default::default()
+                    disk_hits: 3,
                 },
                 bytes: 128 << 20,
                 limit_bytes: 512 << 20,
                 entries: 50,
+                decoder_unique: 3,
+                decoder_padding: 2,
+                spill_bytes: 5 << 20,
+                noise: LayerCacheStats {
+                    misses: 5, hits: 9, disk_hits: 2, evictions: 4, ..Default::default()
+                },
+                noise_spill_bytes: 4 << 20,
             },
             water: Some(water),
             payload_bytes: 131072,
@@ -612,6 +667,10 @@ mod tests {
         assert!(line.contains("water(plans=500.0ms[touched=2,surveyed=1], dec_elev=40.0ms, river_proj=15.0ms, lake_proj=10.0ms[lakes=3], climate=12.0ms, encode=8.0ms)"), "{line}");
         assert!(line.contains("[coast=80.0ms survey_lat=190.0ms drain=95.0ms routes=60.0ms closed_lakes=20.0ms assemble=30.0ms save=25.0ms]"), "{line}");
         assert!(line.contains("overhead=298.0ms"), "{line}");
+        assert!(line.contains("disk_win=3"), "{line}");
+        assert!(line.contains("decoder_keys(new=3,repeat=1,pad=2,ram=1,disk=3,evict=0) window_spill=5.0MiB"), "{line}");
+        assert!(line.contains("noise_tiles(new=5,ram=7,disk=2,evict=4,spill=4.0MiB)"), "{line}");
+        assert!(line.contains("elevation_tiles(new=3,ram=11,disk=6,evict=0,spill=3.0MiB)"), "{line}");
     }
 
     #[test]

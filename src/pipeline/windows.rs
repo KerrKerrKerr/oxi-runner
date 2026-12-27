@@ -1,5 +1,6 @@
-use super::{Grid, Rect};
+use super::{Grid, Rect, spill::Spill};
 pub use crate::tile_log::{CacheStats, LayerCacheStats};
+use anyhow::{Context, Result, ensure};
 use lru::LruCache;
 use std::{
     collections::{HashMap, HashSet},
@@ -102,6 +103,8 @@ fn compute_dynamic_limit(
 
 pub(super) struct Cache {
     layers: [LruCache<Key, Window>; 4],
+    backing: [Spill; 4],
+    failed: Option<String>,
     layer_bytes: [usize; 4],
     bytes: usize,
     limit: usize,
@@ -130,6 +133,14 @@ impl Cache {
         self.created_dirs.clear();
     }
 
+    pub(super) fn disk_dir(&self) -> Option<&Path> {
+        self.disk_dir.as_deref()
+    }
+
+    pub(super) fn fail_batch(&mut self, error: &anyhow::Error) {
+        self.failed = Some(format!("unfinished inference batch: {error:#}"));
+    }
+
     fn build(soft_floor: usize, auto_max: Option<usize>) -> Self {
         Self {
             layers: [
@@ -139,6 +150,8 @@ impl Cache {
                 LruCache::unbounded(),
             ],
             layer_bytes: [0; 4],
+            backing: Default::default(),
+            failed: None,
             bytes: 0,
             limit: soft_floor,
             soft_floor,
@@ -159,9 +172,8 @@ impl Cache {
         Some((bucket, file))
     }
 
-    fn read_disk(&self, layer: Layer, key: Key) -> Option<Vec<f32>> {
-        let root = self.disk_dir.as_deref()?;
-        let (_, path) = Self::disk_path(root, layer, key)?;
+    fn read_disk(root: Option<&Path>, layer: Layer, key: Key) -> Option<Vec<f32>> {
+        let (_, path) = Self::disk_path(root?, layer, key)?;
         let bytes = std::fs::read(&path).ok()?;
         let expected_len = layer.len();
         if bytes.len() != expected_len * 4 {
@@ -178,16 +190,16 @@ impl Cache {
         Some(floats)
     }
 
-    fn write_disk(&mut self, layer: Layer, key: Key, data: &[f32]) {
+    fn write_disk(&mut self, layer: Layer, key: Key, data: &[f32]) -> bool {
         let Some(root) = self.disk_dir.as_deref() else {
-            return;
+            return false;
         };
         let Some((bucket, path)) = Self::disk_path(root, layer, key) else {
-            return;
+            return false;
         };
         if !self.created_dirs.contains(&bucket) {
             if std::fs::create_dir_all(&bucket).is_err() {
-                return;
+                return false;
             }
             self.created_dirs.insert(bucket.clone());
         }
@@ -199,14 +211,16 @@ impl Cache {
         let tmp = bucket.join(format!(".tmp.{}.{seq}.f32", std::process::id()));
         if std::fs::write(&tmp, &bytes).is_err() {
             let _ = std::fs::remove_file(&tmp);
-            return;
+            return false;
         }
         if std::fs::rename(&tmp, &path).is_err() {
             let _ = std::fs::remove_file(&tmp);
+            return false;
         }
+        true
     }
 
-    fn insert_ram(&mut self, layer: Layer, key: Key, data: Vec<f32>) -> Window {
+    fn insert_ram(&mut self, layer: Layer, key: Key, data: Vec<f32>) -> Result<Window> {
         let idx = layer.idx();
         let window = Arc::new(data);
         let added = window.capacity() * 4;
@@ -222,8 +236,13 @@ impl Cache {
         if self.bytes > self.limit || self.bytes > self.soft_floor {
             self.refresh_dynamic_limit(self.bytes > self.limit);
         }
-        self.evict_to_limit();
-        window
+        if let Err(error) = self.evict_to_limit() {
+            // Some results in a multi-window inference batch may still be unpublished.
+            // Never retry that batch as if its missing keys were cold.
+            self.fail_batch(&error);
+            return Err(error);
+        }
+        Ok(window)
     }
 
     fn total_entries(&self) -> usize {
@@ -256,64 +275,94 @@ impl Cache {
         }
     }
 
-    fn pop_layer_lru(&mut self, layer: Layer) -> bool {
+    fn pop_layer_lru(&mut self, layer: Layer) -> Result<bool> {
         let idx = layer.idx();
-        let Some((_, old)) = self.layers[idx].pop_lru() else {
-            return false;
+        let Some((&key, old)) = self.layers[idx].peek_lru() else {
+            return Ok(false);
         };
+        self.backing[idx]
+            .evict(key, old, self.disk_dir.as_deref())
+            .with_context(|| format!("evict {layer:?} {key:?}"))?;
         let freed = old.capacity() * 4;
+        self.layers[idx].pop_lru();
         self.layer_bytes[idx] = self.layer_bytes[idx].saturating_sub(freed);
         self.bytes = self.bytes.saturating_sub(freed);
         self.layer_stats_mut(layer).evictions += 1;
-        true
+        Ok(true)
     }
 
-    fn evict_to_limit(&mut self) {
+    fn evict_to_limit(&mut self) -> Result<()> {
         if self.bytes <= self.limit {
-            return;
+            return Ok(());
         }
         // 1. Trim stale Init windows (> 12.5% of limit): once Latent is cached, Init is dead weight.
         let init_soft = self.limit / 8;
         while self.bytes > self.limit && self.layer_bytes[Layer::Init.idx()] > init_soft {
-            if !self.pop_layer_lru(Layer::Init) {
+            if !self.pop_layer_lru(Layer::Init)? {
                 break;
             }
         }
         // 2. Trim Residual windows (> 55% of limit) so 1 MiB decoder tiles cannot wipe Latent.
         let residual_soft = (self.limit * 55) / 100;
         while self.bytes > self.limit && self.layer_bytes[Layer::Residual.idx()] > residual_soft {
-            if !self.pop_layer_lru(Layer::Residual) {
+            if !self.pop_layer_lru(Layer::Residual)? {
                 break;
             }
         }
         // 3. Fallback priority: Init -> Residual -> Latent -> Coarse.
         for layer in [Layer::Init, Layer::Residual, Layer::Latent, Layer::Coarse] {
             while self.bytes > self.limit {
-                if !self.pop_layer_lru(layer) {
+                if !self.pop_layer_lru(layer)? {
                     break;
                 }
             }
         }
+        Ok(())
     }
 
-    pub(super) fn get(&mut self, layer: Layer, key: Key) -> Option<Window> {
+    pub(super) fn get(&mut self, layer: Layer, key: Key) -> Result<Option<Window>> {
+        if let Some(err) = &self.failed {
+            anyhow::bail!("{err}");
+        }
         if let Some(hit) = self.layers[layer.idx()].get(&key).cloned() {
             self.layer_stats_mut(layer).hits += 1;
-            return Some(hit);
+            return Ok(Some(hit));
         }
-        if let Some(disk_data) = self.read_disk(layer, key) {
-            let win = self.insert_ram(layer, key, disk_data);
+        let backing = &mut self.backing[layer.idx()];
+        let read = || Self::read_disk(self.disk_dir.as_deref(), layer, key);
+        let data = if let Some(grid) = backing
+            .reload(key, layer.len(), read)
+            .with_context(|| format!("reload {layer:?} {key:?}"))?
+        {
+            Some(grid)
+        } else if let Some(grid) = read() {
+            backing.register(key, Some(&grid))?;
+            Some(grid)
+        } else {
+            None
+        };
+        if let Some(disk_data) = data {
+            let win = self.insert_ram(layer, key, disk_data)?;
             let stats = self.layer_stats_mut(layer);
             stats.hits += 1;
             stats.disk_hits += 1;
-            return Some(win);
+            return Ok(Some(win));
         }
         self.layer_stats_mut(layer).misses += 1;
-        None
+        Ok(None)
     }
 
-    pub(super) fn put(&mut self, layer: Layer, key: Key, data: Vec<f32>) -> Window {
-        self.write_disk(layer, key, &data);
+    pub(super) fn put(&mut self, layer: Layer, key: Key, data: Vec<f32>) -> Result<Window> {
+        ensure!(
+            self.failed.is_none(),
+            "window cache unavailable after spill failure"
+        );
+        ensure!(
+            !self.backing[layer.idx()].contains(key),
+            "duplicate {layer:?} window {key:?}"
+        );
+        let written = self.write_disk(layer, key, &data);
+        self.backing[layer.idx()].register(key, written.then_some(data.as_slice()))?;
         self.insert_ram(layer, key, data)
     }
 
@@ -322,6 +371,8 @@ impl Cache {
             bytes: self.bytes,
             limit_bytes: self.limit,
             entries: self.total_entries(),
+            decoder_unique: self.backing[Layer::Residual.idx()].len(),
+            spill_bytes: self.backing.iter().map(Spill::bytes).sum(),
             ..self.stats
         }
     }

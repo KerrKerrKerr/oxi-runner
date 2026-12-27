@@ -7,12 +7,12 @@ use super::{
     hydrograph::{MAX_LEVEL, Patch},
     minmax_filter_2d,
 };
-use crate::pipeline::{Base, Rect, World};
+pub use super::profile::RouteProfile;
+use crate::pipeline::{Base, LayerCacheStats, Rect, World, spill::TileLru};
 use anyhow::Result;
-use lru::LruCache;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 pub const DECODE_CACHE: usize = 96;
 pub const DOMAIN_TILES: usize = 96;
@@ -20,29 +20,48 @@ pub const MAX_WINDOW_PIXELS: usize = 3_500_000;
 pub const MAX_GRAPH_NODES: usize = 180_000;
 pub const MAX_BASIN_SPAN: usize = 961;
 
+#[cfg(test)]
+include!("decoded_test.rs");
+
 /// LRU cache of decoded `384x384` native elevation tiles in metres (`DECODE_PX^2`).
 pub struct DecodedTileCache {
-    cache: LruCache<(i32, i32), Vec<f32>>,
+    failure: Option<String>,
+    cache: TileLru,
     pub vertical_mpb: f32,
 }
 
 impl DecodedTileCache {
     pub fn new(vertical_mpb: f32) -> Self {
         Self {
-            cache: LruCache::new(NonZeroUsize::new(DECODE_CACHE).unwrap()),
+            cache: TileLru::new(DECODE_CACHE, DECODE_PX as usize),
+            failure: None,
             vertical_mpb,
         }
     }
 
     pub fn clear(&mut self) {
-        self.cache.clear();
+        *self = Self::new(self.vertical_mpb);
+    }
+
+    pub(super) fn stats(&self) -> (LayerCacheStats, u64) {
+        self.cache.stats()
+    }
+
+    // TerrainSource uses Unsuitable for geometric rejections, some of which
+    // are intentionally ignored. I/O errors must still abort the whole survey.
+    pub(super) fn check(&self) -> Result<()> {
+        if let Some(err) = &self.failure {
+            anyhow::bail!("decoded terrain unavailable: {err}");
+        }
+        Ok(())
     }
 
     pub fn prefetch<B: Base>(&mut self, world: &mut World<B>, keys: &[(i32, i32)]) -> Result<()> {
+        self.check()?;
         let mut missing = Vec::new();
         let mut seen = HashSet::new();
         for &k in keys {
-            if seen.insert(k) && !self.cache.contains(&k) {
+            if seen.insert(k) && !self.cache.contains(k) {
                 let b = Bounds::tile_bounds(k, DECODE_PX);
                 missing.push(Rect {
                     i: b.i0,
@@ -53,23 +72,31 @@ impl DecodedTileCache {
             }
         }
         if missing.len() > 1 {
-            world.prefetch(true, &missing)?;
+            world
+                .prefetch(true, &missing)
+                .inspect_err(|err| self.failure = Some(format!("{err:#}")))?;
         }
         Ok(())
     }
 
     pub fn get_tile<B: Base>(&mut self, world: &mut World<B>, key: (i32, i32)) -> Result<&[f32]> {
-        if !self.cache.contains(&key) {
-            let b = Bounds::tile_bounds(key, DECODE_PX);
-            let grid = world.elevation(Rect {
-                i: b.i0,
-                j: b.j0,
-                h: b.h(),
-                w: b.w(),
-            })?;
-            self.cache.put(key, grid.data);
-        }
-        Ok(self.cache.get(&key).unwrap().as_slice())
+        self.check()?;
+        let result = (|| -> Result<()> {
+            if self.cache.lookup(key, world.spill_dir())?.is_none() {
+                let b = Bounds::tile_bounds(key, DECODE_PX);
+                let grid = world.elevation(Rect {
+                    i: b.i0,
+                    j: b.j0,
+                    h: b.h(),
+                    w: b.w(),
+                })?;
+                self.cache
+                    .insert(key, Arc::new(grid.data), world.spill_dir())?;
+            }
+            Ok(())
+        })();
+        result.inspect_err(|err| self.failure = Some(format!("{err:#}")))?;
+        Ok(self.cache.peek(key))
     }
 
     /// Assemble an elevation rectangle in metres over any arbitrary native bounds.
@@ -104,6 +131,9 @@ impl DecodedTileCache {
 /// Abstraction over `WatershedDomain` so corridor/lake algorithms can also be unit-tested
 /// on synthetic in-memory terrains without loading neural weights.
 pub trait TerrainSource {
+    fn profile(&self) -> RouteProfile {
+        RouteProfile::default()
+    }
     fn origin(&self) -> [i32; 2];
     fn bounds(&self) -> Bounds;
     fn blocks_per_pixel(&self) -> f64;
@@ -116,6 +146,7 @@ pub trait TerrainSource {
 
 /// Continent-scoped decoded window reader + latent elevation sampler (`WatershedDomain`).
 pub struct WatershedDomain<'a, B: Base> {
+    pub profile: RouteProfile,
     pub world: &'a mut World<B>,
     pub tiles: &'a mut DecodedTileCache,
     pub origin: [i32; 2],
@@ -153,6 +184,7 @@ impl<'a, B: Base> WatershedDomain<'a, B> {
 
     /// Read a decoded elevation window in block units (`/ vertical_mpb`).
     pub fn window(&mut self, bounds: Bounds) -> std::result::Result<Vec<f32>, Unsuitable> {
+        let _scope = self.profile.scope("terrain", bounds.area());
         if bounds.intersect(self.bounds) != Some(bounds) {
             return Err(Unsuitable::new("decoded footprint reaches the domain inset"));
         }
@@ -198,6 +230,7 @@ impl<'a, B: Base> WatershedDomain<'a, B> {
     }
 
     pub fn block_height_at(&mut self, i: i32, j: i32) -> std::result::Result<f32, Unsuitable> {
+        let _scope = self.profile.scope("point", 1);
         let key = (i.div_euclid(DECODE_PX), j.div_euclid(DECODE_PX));
         self.used_keys.insert(key);
         let tile = self
@@ -211,6 +244,9 @@ impl<'a, B: Base> WatershedDomain<'a, B> {
 }
 
 impl<'a, B: Base> TerrainSource for WatershedDomain<'a, B> {
+    fn profile(&self) -> RouteProfile {
+        self.profile.clone()
+    }
     fn origin(&self) -> [i32; 2] {
         self.origin
     }
@@ -658,6 +694,23 @@ pub fn search(
     blocks_per_pixel: f64,
     max_slope: f64,
 ) -> std::result::Result<Vec<[i32; 2]>, Unsuitable> {
+    search_profiled(
+        ground, h, w, guide, allowed, radius, blocks_per_pixel, max_slope,
+        &RouteProfile::default(),
+    )
+}
+
+pub(super) fn search_profiled(
+    ground: &[f32],
+    h: usize,
+    w: usize,
+    guide: &[[f64; 2]],
+    allowed: &[bool],
+    radius: f64,
+    blocks_per_pixel: f64,
+    max_slope: f64,
+    profile: &RouteProfile,
+) -> std::result::Result<Vec<[i32; 2]>, Unsuitable> {
     let stride = if h * w <= MAX_GRAPH_NODES { 1 } else { 2 };
     let sh = h.div_ceil(stride);
     let sw = w.div_ceil(stride);
@@ -721,6 +774,7 @@ pub fn search(
         node: start,
     });
 
+    let dijkstra = profile.scope("dijkstra", count);
     while let Some(DijkState { cost, node }) = heap.pop() {
         if node == finish {
             break;
@@ -763,6 +817,7 @@ pub fn search(
         }
     }
 
+    drop(dijkstra);
     if !dist_arr[finish].is_finite() {
         return Err(Unsuitable::new("no decoded route between the anchors"));
     }

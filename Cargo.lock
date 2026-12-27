@@ -4506,7 +4506,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "burn",
+ "bytemuck",
  "clap",
+ "crc32fast",
  "fastnoise-lite",
  "form_urlencoded",
  "libc",
@@ -4516,6 +4518,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tiny_http",
 ]
 

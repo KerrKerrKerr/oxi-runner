@@ -3,16 +3,16 @@
 mod conditioning;
 mod plates;
 mod reconstruct;
+pub(crate) mod spill;
 mod windows;
 
 use crate::{Stage, coarse::Coarse, decoder::Decoder};
 use anyhow::{Result, ensure};
 use conditioning::{Conditioning, gaussian};
-use lru::LruCache;
 use rayon::prelude::*;
+use spill::TileLru;
 use std::{
     collections::{BTreeSet, HashMap},
-    num::NonZeroUsize,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -188,8 +188,9 @@ pub struct World<B> {
     conditioning: Conditioning,
     config: Settings,
     cache: Cache,
-    decoder_noise_tiles: LruCache<(i64, i64), Arc<Vec<f32>>>,
+    decoder_noise_tiles: TileLru,
     pub counts: [u64; 3],
+    decoder_padding: u64,
     timings: Timings,
 }
 
@@ -225,8 +226,9 @@ impl<B: Base> World<B> {
             conditioning,
             config,
             cache,
-            decoder_noise_tiles: LruCache::new(NonZeroUsize::new(128).unwrap()),
+            decoder_noise_tiles: TileLru::new(128, 512),
             counts: [0; 3],
+            decoder_padding: 0,
             timings: Timings::default(),
         })
     }
@@ -236,7 +238,17 @@ impl<B: Base> World<B> {
     }
 
     pub fn cache_stats(&self) -> CacheStats {
-        self.cache.stats()
+        let (noise, noise_spill_bytes) = self.decoder_noise_tiles.stats();
+        CacheStats {
+            noise,
+            noise_spill_bytes,
+            decoder_padding: self.decoder_padding,
+            ..self.cache.stats()
+        }
+    }
+
+    pub(crate) fn spill_dir(&self) -> Option<&Path> {
+        self.cache.disk_dir()
     }
 
     pub fn set_window_disk_dir(&mut self, dir: std::path::PathBuf) {
@@ -257,7 +269,8 @@ impl<B: Base> World<B> {
                 Some(max_mb) => Cache::new_expandable(self.config.cache_mb << 20, max_mb << 20),
                 None => Cache::new(self.config.cache_mb << 20),
             };
-            self.decoder_noise_tiles.clear();
+            self.decoder_noise_tiles = TileLru::new(128, 512);
+            self.decoder_padding = 0;
         }
     }
 
@@ -269,7 +282,7 @@ impl<B: Base> World<B> {
         let mut pinned = Windows::new(layer);
         let mut missing = Vec::new();
         for key in keys {
-            if let Some(window) = self.cache.get(layer, key) {
+            if let Some(window) = self.cache.get(layer, key)? {
                 pinned.insert(key, window);
             } else {
                 missing.push(key);
@@ -283,7 +296,9 @@ impl<B: Base> World<B> {
                 Layer::Init | Layer::Latent => {
                     self.latent_windows(group, layer == Layer::Latent)?
                 }
-                Layer::Residual => self.decoder_windows(group)?,
+                Layer::Residual => self
+                    .decoder_windows(group)
+                    .inspect_err(|e| self.cache.fail_batch(e))?,
             };
             ensure!(fields.len() == group.len(), "incomplete window batch");
             for (&key, field) in group.iter().zip(fields) {
@@ -291,7 +306,7 @@ impl<B: Base> World<B> {
                     field.len() == layer.len() && field.iter().all(|v| v.is_finite()),
                     "invalid {layer:?} field at {key:?}"
                 );
-                pinned.insert(key, self.cache.put(layer, key, field));
+                pinned.insert(key, self.cache.put(layer, key, field)?);
             }
         }
         Ok(pinned)
@@ -469,7 +484,12 @@ impl<B: Base> World<B> {
                         if batch_tiles.contains_key(&(y, x)) {
                             continue;
                         }
-                        if let Some(tile) = self.decoder_noise_tiles.get(&(y, x)) {
+                        // Absolute native coordinates are i32; 512-pixel tile
+                        // indices fit i32 even where the apron crosses zero.
+                        if let Some(tile) = self
+                            .decoder_noise_tiles
+                            .lookup((y as i32, x as i32), self.cache.disk_dir())?
+                        {
                             batch_tiles.insert((y, x), Arc::clone(tile));
                         } else {
                             missing_tiles.insert((y, x));
@@ -484,7 +504,11 @@ impl<B: Base> World<B> {
                     .map(|(y, x)| ((y, x), Arc::new(conditioning::gaussian_tile(seed, y, x, 512))))
                     .collect();
                 for (k, tile) in built {
-                    self.decoder_noise_tiles.put(k, Arc::clone(&tile));
+                    self.decoder_noise_tiles.insert(
+                        (k.0 as i32, k.1 as i32),
+                        Arc::clone(&tile),
+                        self.cache.disk_dir(),
+                    )?;
                     batch_tiles.insert(k, tile);
                 }
             }
@@ -512,11 +536,10 @@ impl<B: Base> World<B> {
             for &r in batch {
                 z.extend_from_slice(&latents.stitch(r).data[..4 * 4096]);
             }
-            // Preserve a fixed convolution shape even for partial batches.
-            for _ in batch.len()..n {
-                z.extend_from_within(..4 * 4096);
-                noise.extend_from_within(..512 * 512);
-            }
+            // Preserve the convolution shape without copying a real window
+            // into unused lanes. Decoder convolutions never mix batch items.
+            z.resize(n * 4 * 4096, 0.0);
+            noise.resize(n * 512 * 512, 0.0);
             self.timings.decoder_z += started.elapsed();
             let started = Instant::now();
             let y = Decoder::read(self.decoder.forward(self.decoder.upload(z, noise)?)?)?;
@@ -529,6 +552,7 @@ impl<B: Base> World<B> {
             );
             self.timings.decoder_model += started.elapsed();
             self.counts[2] += batch.len() as u64;
+            self.decoder_padding += (n - batch.len()) as u64;
         }
         Ok(result)
     }

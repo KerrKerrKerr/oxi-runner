@@ -8,7 +8,7 @@ use super::{
     binary_dilation_box, binary_dilation_faces_iters, binary_propagation_faces,
     decoded::{
         TerrainSource, native_path, path_bounds_f64, path_bounds_i32, sample_polyline, sea_anchor,
-        search, shore_guide, survey_lake,
+        search_profiled, shore_guide, survey_lake,
     },
     drainage::{Drainage, Route, RouteEnd},
     edt_2d, gaussian_filter_1d,
@@ -618,13 +618,16 @@ fn search_piece<D: TerrainSource>(
     let allowed: Vec<bool> = ground.iter().map(|v| v.is_finite()).collect();
 
     let bank = ((max_width * 0.45 / bpp).ceil() as usize).max(1);
+    let shoulders_timer = domain.profile().scope("shoulders", h * w);
     let shoulders = uniform_filter_2d(&ground, h, w, 2 * bank + 1);
     let vcost = valley_cost(&ground, h, w, max_width, bpp);
     let terrain: Vec<f32> = (0..h * w)
         .map(|i| ground[i] + 0.5 * (shoulders[i] - ground[i]).max(0.0) + vcost[i])
         .collect();
 
-    let raw = search(
+    drop(shoulders_timer);
+    let search_timer = domain.profile().scope("search_grid", h * w);
+    let raw = search_profiled(
         &terrain,
         h,
         w,
@@ -633,7 +636,10 @@ fn search_piece<D: TerrainSource>(
         radius as f64,
         bpp,
         settings.max_slope,
+        &domain.profile(),
     )?;
+    drop(search_timer);
+    let _bends = domain.profile().scope("path_and_bends", 0);
     let raw_f: Vec<[f64; 2]> = raw.iter().map(|p| [p[0] as f64, p[1] as f64]).collect();
     let mut path = native_path(&raw_f, &ground, &allowed, h, w)?;
     let mut arc = bridge_distances(&raw, &path, bpp);
@@ -1001,6 +1007,7 @@ pub fn trace_channel<D: TerrainSource>(
         let ground = domain.window(bounds)?;
         let gh = bounds.h();
         let gw = bounds.w();
+        let _relief = domain.profile().scope("relief", gh * gw);
         let max11 = minmax_filter_2d(&ground, gh, gw, 11, true, None);
         let max_sh = minmax_filter_2d(&ground, gh, gw, (2 * shoulder + 1) as usize, true, None);
         let min7 = minmax_filter_2d(&ground, gh, gw, 7, false, None);
@@ -1135,6 +1142,7 @@ fn bank_stages(
     h: usize,
     w: usize,
     step: i32,
+    profile: &super::profile::RouteProfile,
 ) -> Result<Vec<i32>, Unsuitable> {
     let n = h * w;
     let dry_in: Vec<f32> = (0..n)
@@ -1162,6 +1170,7 @@ fn bank_stages(
 
     let step_f = step as f32;
     for _ in 0..12 {
+        let _pass = profile.scope("bank_relax", n);
         let lower = minmax_filter_2d(&stage, h, w, 3, false, None);
         let mut changed = false;
         for i in 0..n {
@@ -1293,6 +1302,7 @@ fn project_channel<D: TerrainSource>(
         let w = bounds.w();
         let n = h * w;
 
+        let axis_timer = domain.profile().scope("axis_distance", n);
         let mut axis = vec![-1_i32; n];
         let mut seed = vec![false; n];
         for &id in &ids {
@@ -1309,6 +1319,8 @@ fn project_channel<D: TerrainSource>(
             index[p] = axis[nearest[p] as usize] as usize;
         }
 
+        drop(axis_timer);
+        let wet_timer = domain.profile().scope("wet_extent", n);
         let mut bank = ground.clone();
         let mut existing = vec![0i16; n];
         graph.project(bounds, &mut bank, &mut existing, 1.0);
@@ -1381,7 +1393,10 @@ fn project_channel<D: TerrainSource>(
         let seed_allowed: Vec<bool> = (0..n).map(|p| seed[p] && allowed[p]).collect();
         let wet = binary_dilation_faces_iters(&seed_allowed, &allowed, h, w, flood_steps);
         let bank_min: Vec<f32> = (0..n).map(|p| bank[p].min(shaped[p])).collect();
-        let level = bank_stages(&level, &wet, &existing, &bank_min, h, w, step)?;
+        drop(wet_timer);
+        let stage_timer = domain.profile().scope("bank_stages", n);
+        let level = bank_stages(&level, &wet, &existing, &bank_min, h, w, step, &domain.profile())?;
+        drop(stage_timer);
 
         // Check tile's own centreline constraints before committing any patch.
         let oi0 = (owned.i0 - bounds.i0) as usize;
@@ -1415,6 +1430,7 @@ fn project_channel<D: TerrainSource>(
                 bed[p] = shaped[p].min(bottom);
             }
         }
+        let grade_timer = domain.profile().scope("grade_banks", n);
         grade_banks(
             &shaped,
             &mut bed,
@@ -1427,6 +1443,8 @@ fn project_channel<D: TerrainSource>(
             settings.bank_width,
             settings.bank_slope,
         );
+        drop(grade_timer);
+        let valley_timer = domain.profile().scope("dry_valley", n);
         dry_valley(
             channel,
             &index,
@@ -1441,6 +1459,7 @@ fn project_channel<D: TerrainSource>(
             w,
         );
 
+        drop(valley_timer);
         let mut fill = vec![f32::NEG_INFINITY; n];
         for p in 0..n {
             if correction[p] < 0.0 {
@@ -1851,6 +1870,7 @@ pub fn channel_patches<D: TerrainSource>(
     let bpp = domain.blocks_per_pixel();
     let mut final_patches = None;
     for _ in 0..4 {
+        let _pass = domain.profile().scope("projection", 0);
         let mut ceilings = channel.stages.clone();
         let patches = project_channel(domain, channel, graph, lakes, settings, &mut ceilings)?;
         if ceilings == channel.stages {
@@ -1892,6 +1912,7 @@ pub fn channel_patches<D: TerrainSource>(
         return Err(Unsuitable::new("bank grade did not settle"));
     };
     if channel.sea && settings.sea_transition {
+        let _mouth = domain.profile().scope("mouth", 0);
         let mut projected = graph.clone();
         projected.admit(&patches, settings.step_cap())?;
         if let Some(mp) = mouth_patch(domain, channel, &projected, settings)? {
@@ -2043,7 +2064,10 @@ pub fn refine_route<D: TerrainSource>(
 ) -> Result<RefinedRoute, Unsuitable> {
     let bpp = domain.blocks_per_pixel();
     let step_cap = settings.step_cap();
+    let profile = domain.profile();
+    let guide_timer = profile.scope("guide", 0);
     let (mut guide, q, floor) = valley_guide(domain, route, settings)?;
+    drop(guide_timer);
 
     if let Some(parent_pts) = parent {
         if parent_pts.is_empty() {
@@ -2077,6 +2101,7 @@ pub fn refine_route<D: TerrainSource>(
         *guide.last_mut().unwrap() = pk;
     }
     if route.end == RouteEnd::Ocean {
+        let _anchor = profile.scope("sea_anchor", 0);
         let anchor = sea_anchor(domain, *guide.last().unwrap())?;
         *guide.last_mut().unwrap() = anchor;
     }
@@ -2087,9 +2112,12 @@ pub fn refine_route<D: TerrainSource>(
     let mut incomplete = None;
 
     let leg_res = (|| -> Result<(), Unsuitable> {
+        let leg_timer = profile.scope("lake_legs", 0);
         let legs = build_legs(domain, network, route, &guide, &q, &floor, settings)?;
+        drop(leg_timer);
         for leg in legs {
             let sea = leg.downstream.is_none() && route.end == RouteEnd::Ocean;
+            let trace_timer = profile.scope("trace", 0);
             let mut channel = trace_channel(
                 domain,
                 &leg.section,
@@ -2101,6 +2129,7 @@ pub fn refine_route<D: TerrainSource>(
                 sea,
                 leg.upstream.is_none(),
             )?;
+            drop(trace_timer);
             let mut pending: Vec<&Patch> = Vec::new();
             if let Some(up) = &leg.upstream {
                 pending.push(up);
@@ -2139,6 +2168,7 @@ pub fn refine_route<D: TerrainSource>(
         ));
     }
 
+    let admission = profile.scope("admission", 0);
     let mut staged = graph.clone();
     if !staged.admit(&patches, step_cap)? {
         return Err(Unsuitable::new("decoded basin already retained"));
@@ -2148,6 +2178,8 @@ pub fn refine_route<D: TerrainSource>(
     }
 
     // Measure diagnostic fitness on this candidate's own isolated Hydrograph.
+    drop(admission);
+    let _fitness = profile.scope("fitness", 0);
     let mut solo = Hydrograph::new();
     let _ = solo.admit(&patches, step_cap)?;
     let sea_outlet = channels.last().is_some_and(|c| c.sea);

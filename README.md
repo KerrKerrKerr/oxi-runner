@@ -140,6 +140,123 @@ Pass `--host 0.0.0.0` only on a trusted LAN (there is no authentication).
 Pass `--warmup` to run an initial inference tile before opening the listening
 socket.
 
+#### Cache pressure and watershed diagnostics
+
+For one active seed, the runner computes each model window (Coarse, both Base
+steps and Decoder), 512×512 Decoder noise tile and 384×384 watershed elevation
+tile at most once. `--cache-mb` still limits resident model windows. Noise and
+watershed elevations keep their separate fixed LRUs (128 and 54 MiB).
+A cache hit can come from RAM, an existing persistent Coarse/Latent file,
+or private scratch space.
+The first eviction of an unbacked grid writes an exact copy; later evictions
+reuse it. The index retains one small record per distinct key. Prefetch skips
+already reconstructed tiles, including spilled tiles.
+
+Scratch files are unnamed and released on seed change or process exit. They
+use the recipe's `windows/` directory when attached, otherwise
+`$XDG_CACHE_HOME/oxi-runner` (default `~/.cache/oxi-runner`, falling back to
+the system temporary directory if both variables are absent). Choose a disk
+filesystem with enough free space. Scratch grows with distinct evictions:
+1 MiB per Decoder window or noise tile, 576 KiB per elevation tile, 80 KiB
+per Base window, 96 KiB per Coarse window. Persistent grids need
+no second copy. Failed spills and damaged or missing backing for known keys
+are errors; a failed survey cannot publish a partial river plan. Restore disk
+space and restart the worker after a spill failure. Persistent recipe files
+and completed plans retain their existing restart behavior.
+
+Read `worldgen: tile` deltas in stderr or the managed terrain log:
+
+- `decoder_keys`: new unique keys, repeat evaluations, fixed-batch padding
+  slots, RAM hits, disk hits and evictions. `win` counts actual requested
+  windows, excluding padding. `window_spill` covers all model layers.
+- `noise_tiles`, `elevation_tiles`: first builds, RAM hits, disk hits, evictions
+  and newly spilled bytes. An elevation hit bypasses stitching and reconstruction.
+- `worldgen: routes exclusive`: milliseconds/calls/pixels for the candidate
+  loop. Nested work is charged once; `other` includes bookkeeping. Pixel
+  counts include revisits and halos; Dijkstra counts walkable cells. The
+  rejected-candidate time overlaps the phases. `worldgen: route pipeline`
+  breaks down the model work **inside** terrain fetches. Closed basins are
+  timed separately. The plan's `decoderWindows` is a coverage estimate;
+  use the live counters to measure work including warm-up and prefetch.
+
+#### Reproduce the eviction test
+
+With the CUDA `tuned` release build and the weights above, run these separately
+on Linux. Each command needs a fresh output directory and about 6 GiB free for
+this seed. The [replay](tools/audit_watershed.py) starts a managed worker, then
+requests a river tile, its neighbour and the original tile again. It checks for
+spill hits, zero repeated evaluations and identical responses on the repeat.
+Keep the output to inspect the logs, tiles and plan (`--report-only`).
+
+```bash
+python3 tools/audit_watershed.py target/audit/normal --cache-mb 768
+python3 tools/audit_watershed.py target/audit/pressure --cache-mb 64
+```
+
+The fixture uses seed `3418907665`, 260×260 at `(187646,187646)`, tectonic
+30/11 blocks per pixel, 5.5 m per block, plains bias 50, CUDA FP16, Base 64L2
+batch 8, Decoder batch 2 and `OXI_TILES=4,8,4,2`. For comparison use
+`--baseline --exe /path/to/old/oxi-runner` with an earlier binary. The original
+`39243a8` counters count evaluations; the reference measurement also inserted
+each successfully evaluated window key into a per-layer set and counted each
+elevation reconstruction and distinct tile coordinate.
+
+On a Xeon E5-2682 v4 with an RTX 2060 SUPER and NVMe, the first request after
+warm-up took 398.67 s before spill and 174.62 s with spill at 768 MiB. These
+are individual wall times. Warm-up accounted for four keys. Of the original
+15,717 further Decoder evaluations **during planning**, 2,058 were new and
+13,659 were repeats. Serving the tile added 16 more repeats. With spill the
+whole request ran 2,058 evaluations, hit RAM 14,570 times and disk 3,267 times,
+and rebuilt none of the 1,648 elevation tiles. Batch padding fell from 1,769
+lanes to 440; unused lanes now receive zeros. The neighbour and repeat needed
+no Decoder work. Peak worker RSS rose from 1,995 to 2,273 MiB; scratch grew
+by 4,606 MiB including noise and elevations.
+
+The 64 MiB run took 179.84 s, peaked at 1,563 MiB RSS and added 4,664 MiB of
+scratch. The eviction order protects Latent ahead of Decoder, so **all 17,837
+Decoder hits came from disk** across 19,899 evictions, with zero repeats.
+These are logical reads; the OS can serve them from its page cache.
+
+Of the original 13,659 planning repeats, 11,564 occurred in the candidate loop
+(13,611 evaluations for 2,047 new keys), and 2,095 in closed basins (2,106
+for 11). The candidate loop alone rebuilt 3,520 elevations. Its measured
+pipeline time fell from 187.64 to 32.38 s, including a drop from 100.41 to
+16.09 s in the Decoder model.
+
+The detailed candidate loop fell from 322.36 s to 129.99 s at 768 MiB. Its
+remaining wall time breaks down as follows:
+
+- **49.00 s** projecting channels, flooding, grading banks and carving terraces.
+  `project_channel` processes overlapping rectangles with margins. The 875
+  projection attempts touched 4,479 rectangles (313 million pixels). Bank
+  relaxation alone ran 5,823 full 3×3 minimum-filter passes (427 million pixels).
+- **37.08 s** obtaining terrain, including 16.09 s in Decoder inference, 5.27 s
+  preparing noise and 8.26 s stitching and reconstructing grids.
+- **31.35 s** finding paths through 2,404 pieces. The eight-neighbour Dijkstra
+  loop took 14.05 s; the rest prepared the cost surfaces and search grids,
+  recovered the path and adjusted bends.
+- **8.92 s** tracing and estimating channel profiles, including three relief
+  filters per rectangle. The remaining 3.64 s covered admission, fitness,
+  mouths, guides, lake sections and bookkeeping.
+
+The 260 rejected candidates took 23.46 s **within** these times. The most
+common reasons were excessive cut depth (64) and insufficient exposed length
+(49). Previously accepted channels constrain later tributaries. The first
+targets for further work are the full-rectangle filters and distance transforms in
+`project_channel`, `bank_stages` and `grade_banks`. Preserve their wet masks,
+boundary conditions and tie order. Closed lakes run separately (30.12 → 1.12 s).
+
+The 768 MiB comparison matched all three response bodies and the complete
+frozen hydrograph (556 retained routes, 146 lakes). Only diagnostic fitness
+values differed in the overlays, by at most 2.85e-14. Separate tuned CUDA
+processes can produce different fields: the first 64 MiB run retained 555
+routes. A second 64 MiB run (180.10 s) matched the original 556-route
+hydrograph and tile bytes with exactly the same eviction and Decoder counters
+as the first pressure run. The pre-spill `decode` command also produced two
+distinct outputs in four fresh processes given identical inputs. Use
+within-worker equality and the grid reload checks to distinguish reuse from
+cross-process repeatability.
+
 ### 2. Query terrain over HTTP
 
 ```bash

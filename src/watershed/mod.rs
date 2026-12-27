@@ -8,6 +8,7 @@ pub mod decoded;
 pub mod drainage;
 pub mod hydrograph;
 pub mod plan;
+mod profile;
 
 use std::collections::VecDeque;
 
