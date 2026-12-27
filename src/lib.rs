@@ -2,7 +2,10 @@
 pub mod base;
 pub mod coarse;
 pub mod decoder;
+#[cfg(target_arch = "x86_64")]
+mod direct;
 mod edm;
+pub use edm::{EdmKernel, EdmKernels};
 pub mod file;
 #[cfg(feature = "http")]
 pub mod overview;

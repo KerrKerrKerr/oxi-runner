@@ -24,7 +24,8 @@ script over HTTP, or in `managed` mode by
     auto-infers channel width (`model_channels`), block depth
     (`layers_per_block`), and attention blocks from SafeTensors — supports
     distilled checkpoints (`64L2`, `96L2`, `128L3`, `192L1`) as well as the
-    unmodified upstream `192L3` teacher checkpoint.
+    unmodified upstream `192L3` teacher checkpoint. Coarse and Base share a
+    [direct CPU convolution kernel](#cpu-coarse-and-base) with the Decoder.
   - **Decoder `LowResDecoder`** (`src/decoder.rs`): distilled single-pass
     512×512 residual decoder (`proposed.safetensors`), with a
     [direct CPU convolution kernel](#cpu-decoder) on x86-64 AVX2/FMA.
@@ -331,7 +332,7 @@ Binary body layout (row-major `[i, j]`, `N = H × W` pixels, little-endian):
 ## CLI Reference
 
 ```text
-oxi-runner [--weights PATH] [--device cpu|cuda] [--dtype fp32|fp16] <COMMAND>
+oxi-runner [--weights PATH] [--device cpu|cuda] [--dtype fp32|fp16] [--edm-kernel matmul|direct] <COMMAND>
 ```
 
 | Subcommand | Purpose |
@@ -347,10 +348,153 @@ Run `oxi-runner <subcommand> --help` for all options.
 
 ---
 
+## CPU Coarse and Base
+
+On x86-64 CPUs with AVX2 and FMA, Coarse uses the
+[direct FP32 kernel](src/direct.rs) for supported 3×3 convolutions. Base
+uses it with two or more Rayon workers. Single-worker Base, other
+CPUs, unsupported shapes and all 1×1 projections use the existing
+[Flex matrix path](src/edm.rs). Attention and CUDA inference are unchanged.
+To compare paths, put `--edm-kernel matmul` or `--edm-kernel direct` **before**
+`coarse`, `base`, `serve` or `managed`. This override leaves the Decoder
+alone. Explicit `direct` requires an AVX2/FMA CPU. The disk cache signature
+includes the executable and, on CPU, the selected kernels. Switching builds
+or kernels starts a separate cache for model windows, tiles and plans.
+
+Both paths keep each pixel's channels contiguous, normalize and pack weights
+once, and split skip inputs identically. The matrix path copies each 3×3
+neighborhood into a row of a temporary matrix (`im2col`). For a 64×64
+input with 128 channels this fills 18 MiB in several strips. The direct
+kernel copies the input once into a reusable 66×66 buffer (2.13 MiB),
+including a zero border. Rayon workers process independent output rows.
+One pair of eight-lane AVX2 vectors holds weights for 16 outputs. Six
+adjacent pixels share the same weights, with 12 independent accumulators
+to keep fused multiply-add instructions in flight. The weights for each
+partial dot product occupy at most 32 KiB. Short final strips follow
+`gemm-common` 0.19's small-matrix reduction order to limit rounding drift.
+
+Coarse performs 17 internal 128→128 convolutions per step for 20 steps.
+Including the two input branches (one computed once) and output, that is
+381 direct 3×3 operations. Across one sample, the temporary matrices would
+contain 6,498 MiB of values, versus 768 MiB of padded inputs. The two
+tested Base checkpoints use 70 such operations per forward across 64×64
+down to 8×8. Per window the corresponding totals are
+287.3 → 35.7 MiB (64L2) and 430.5 → 53.5 MiB
+(96L2). These are sums of buffer contents from layer shapes:
+`4 × 9 × H × W × Cin` versus `4 × (H+2) × (W+2) × Cin` bytes per operation.
+They exclude weights, outputs and other layers. Peak process memory and
+traffic to physical RAM are separate quantities.
+
+### CPU model timings
+
+The [pinned sweep](results/edm-cpu.json) used a single native release
+executable on a Xeon E5-2682 v4 with 16 cores and 32 logical CPUs. These
+are medians of six timed forwards per kernel at eight threads:
+
+- **Coarse** (one sample): 5.094 → 2.197 s (**2.32×**). Peak process RSS
+  went from 49.2 to 50.8 MiB.
+- **Base 64L2** (batch four): 893.88 → 429.00 ms (**2.08×**), or
+  223.47 → 107.25 ms/window. RSS went from 158.0 to 164.8 MiB.
+- **Base 96L2** (batch four): 1,588.62 → 873.75 ms (**1.82×**), or
+  397.16 → 218.44 ms/window. RSS went from 294.4 to 304.6 MiB.
+
+The fastest direct times among 4, 8, 16 and 32 threads came at **16**:
+1.566 s per Coarse sample, 88.26 ms/window for 64L2 and 149.49 ms/window
+for 96L2. Using both hardware threads per core was slower for all three.
+The runner's thread defaults are unchanged. Other applications were active
+during the sweep. Treat the results as comparisons on this host. Other
+CPUs or matrix libraries can group floating-point additions differently.
+
+With eight workers and [normal scheduler affinity](results/edm-cpu-unpinned.json),
+the speedups were 1.99×, 1.83× and 1.55×, respectively. With
+[single-window Base batches](results/edm-cpu-b1.json) on CPUs 0–7, the
+medians were 243.82 → 155.74 ms (64L2) and 461.31 → 303.24 ms (96L2).
+
+The [one-worker check](results/edm-cpu-serial.json) had only two timed
+passes per kernel and overlapped other build work on separate cores.
+Coarse improved from 14.90 to 13.19 s. Base 64L2 was 2.5% slower and
+96L2 was 14.4% slower. A [six-pass Base repeat](results/edm-cpu-serial-base.json)
+found a 6.3% time saving for 64L2 but an 11.8% penalty for 96L2.
+With [two workers](results/edm-cpu-two.json) direct won by 1.18× and
+1.04× respectively. The automatic choice keeps single-worker Base on
+the matrix path because the 64L2 gain was inconsistent and both 96L2
+comparisons favored matrix multiplication.
+
+Across all 24 benchmark cases, including repeats, each process's final
+tensor matched the matrix reference byte for byte. Timings use explicit
+kernel choices in one CPU build, before enabling automatic selection.
+As a separate check, the final portable CPU and native `cuda,tuned`
+releases matched `a641fcd` on the same fixtures with CPU FP32. The native
+release also matched that version's CUDA FP16 results for each checkpoint
+on a GeForce RTX 2060 SUPER (`OXI_TILES=4,8,4,2`).
+
+Coarse has hundreds of full-size layers with 64 independent rows each.
+Base also runs smaller layers (as few as eight rows per window), attention
+and 1×1 projections. Those last two still take the same paths. Both kernels
+already use SIMD and parallel work. The direct path reduces copying,
+keeps weights near the arithmetic and avoids waiting for each `im2col`
+strip and matrix product before starting the next one. Hardware counters
+were unavailable, so the timings cannot separate those effects.
+
+### Terrain replay
+
+The [eight-thread HTTP comparison](results/edm-http.json) used Base 64L2,
+the direct Decoder in both paths and rivers off. Over four requests from an
+empty cache, mean total server time fell from **40.99 to 21.16 s** (1.94×,
+48.4% less time). The two matrix replays took 41.46 and 40.53 s; the two
+direct replays took 21.05 and 21.26 s. All response bytes matched, including
+height and climate. The first request alone averaged 38.06 → 19.31 s.
+The last two requests reused cached model outputs and took 5–8 ms each.
+
+An additional replay with automatic selection in the installed `cuda,tuned`
+build on CPU matched all four responses. Each replay evaluated four Coarse
+windows, 86 Base windows across the two steps, and six Decoder windows.
+Coarse including conditioning and plains
+bias fell from 21.15 to 9.69 s. Base inference fell from 18.66 to 10.28 s.
+Decoder inference stayed near 1.08 s. The two optimized stages still take
+about 94% of this workload. These log timings exclude server startup,
+network transfer and watershed planning.
+
+### Reproduce the Coarse and Base comparison
+
+Use the [weights layout](#model-weights) above, Linux and Python 3.11+
+(standard library). Build on the benchmark machine:
+
+```bash
+RUSTFLAGS='-C target-cpu=native' cargo build --locked --release --target-dir target/edm
+exe=target/edm/release/oxi-runner
+python3 tools/bench_edm_cpu.py --exe "$exe" --threads 8 16 32 4 > target/edm-cpu.json
+python3 tools/bench_edm_cpu.py --exe "$exe" --unpin > target/edm-cpu-unpinned.json
+python3 tools/bench_edm_cpu.py --exe "$exe" --models 64L2 96L2 --base-batch 1 > target/edm-cpu-b1.json
+python3 tools/bench_edm_cpu.py --exe "$exe" --threads 1 --runs 1 > target/edm-cpu-serial.json
+python3 tools/bench_edm_cpu.py --exe "$exe" --threads 1 --models 64L2 96L2 > target/edm-cpu-serial-base.json
+python3 tools/bench_edm_cpu.py --exe "$exe" --threads 2 --models 64L2 96L2 > target/edm-cpu-two.json
+python3 tools/bench_edm_http.py --exe "$exe" > target/edm-http.json
+```
+
+The [model benchmark](tools/bench_edm_cpu.py) generates seeded Gaussian
+fixtures. It runs `matmul`, `direct`, `direct`, `matmul` as fresh processes
+on the first N allowed logical CPUs, each with `RAYON_NUM_THREADS=N`.
+It records initialization and the first pass separately, pools the next
+`--runs` synchronized passes (default three) per process, and checks each
+process's final FP32 tensor against the first matrix result. Peak RSS is
+the larger process high-water mark per kernel. Coarse measures a complete
+20-step sample. Base measures **one forward** at the first noise angle;
+terrain generation also runs a second denoising step with overlapping
+windows. Use `--unpin` to inherit scheduler affinity, `--base-batch` to
+vary the batch, or `--model-dir` to point either script at another directory.
+
+The [HTTP replay](tools/bench_edm_http.py) starts each server with an empty
+cache in the same order. It compares all four terrain response bodies,
+including the repeat. It uses the seed, coordinates and settings described
+in the [Decoder measurements](#measurements) below.
+
+---
+
 ## CPU Decoder
 
 `decode`, `serve`, `managed` and `bench` automatically select the
-[direct kernel](src/decoder/cpu/direct.rs) on x86-64 with AVX2 and FMA.
+[direct kernel](src/direct.rs) on x86-64 with AVX2 and FMA.
 Other CPUs use the Coarse/Base `im2col` + Flex matrix multiplication path.
 The CPU kernel choice participates in the tile and plan cache signature.
 CUDA still uses the original Burn tensor path.
@@ -411,7 +555,7 @@ the standard library. Each `threads:batch` case uses identical seeded
 Gaussian inputs for `bench --cpu-kernel generic` (original Flex), `matmul`
 (channels-last with the same bias and shuffle code as direct), and the
 production default. `--cpu-kernel direct` explicitly requires AVX2/FMA.
-Only `bench` accepts overrides. Each sweep starts fresh processes and
+Only `bench` accepts Decoder overrides. Each sweep starts fresh processes and
 discards the first forward pass; the second sweep reverses the order.
 The script checks each process's final output against the generic reference
 and reports peak process RSS, initialization and forward times separately.

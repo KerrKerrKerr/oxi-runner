@@ -1,23 +1,14 @@
 //! FP32 decoder. Keep channels adjacent from the input shuffle through all
 //! three upsampling levels. Only the single-channel result goes back to Burn.
 use super::{CpuKernel, Inputs, Network, PIXELS, Z_LEN};
-use crate::edm::{self, CpuNhwc};
+use crate::edm::{self, CpuNhwc, EdmKernel};
 use anyhow::Result;
 use burn::tensor::{Device, FloatDType, Tensor, TensorData};
 use rayon::prelude::*;
 
-#[cfg(target_arch = "x86_64")]
-mod direct;
-
 pub(super) struct Conv {
-    kernel: Kernel,
+    kernel: edm::Conv,
     bias: Vec<f32>,
-}
-
-enum Kernel {
-    Matmul(edm::Conv),
-    #[cfg(target_arch = "x86_64")]
-    Direct(direct::Conv),
 }
 
 impl Conv {
@@ -28,37 +19,19 @@ impl Conv {
         cout: usize,
         kernel: CpuKernel,
     ) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        if kernel == CpuKernel::Direct {
-            let conv = direct::Conv::new(&w, cin, cout);
-            return Self {
-                kernel: Kernel::Direct(conv),
-                bias,
-            };
-        }
-        debug_assert_eq!(kernel, CpuKernel::Matmul);
+        let kernel = match kernel {
+            CpuKernel::Direct => EdmKernel::Direct,
+            CpuKernel::Matmul => EdmKernel::Matmul,
+            CpuKernel::Generic => unreachable!("generic decoder uses the tensor path"),
+        };
         Self {
-            kernel: Kernel::Matmul(edm::Conv::from_oihw(
-                w,
-                cout,
-                cin,
-                3,
-                &Device::flex(),
-                FloatDType::F32,
-            )),
+            kernel: edm::Conv::from_oihw(w, cout, cin, 3, &Device::flex(), FloatDType::F32, kernel),
             bias,
         }
     }
 
     fn apply(&self, x: &CpuNhwc, padding: &mut Vec<f32>) -> Result<CpuNhwc> {
-        match &self.kernel {
-            Kernel::Matmul(conv) => {
-                debug_assert!(padding.is_empty());
-                conv.apply_cpu(x)
-            }
-            #[cfg(target_arch = "x86_64")]
-            Kernel::Direct(conv) => Ok(conv.apply(x, padding)),
-        }
+        self.kernel.apply_cpu(x, padding)
     }
 }
 

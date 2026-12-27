@@ -2,7 +2,7 @@
 //! The checkpoint's `16x16` keys name the training resolution. WorldPipeline
 //! actually runs this fully convolutional network on 64x64 windows.
 use crate::{
-    Stage,
+    EdmKernel, Stage,
     edm::{
         Conv, CpuNhwc, cat_channels, load_conv_split_in, mp_silu, mp_sum_03, normalize_channels,
         normalize_mp_weight,
@@ -44,6 +44,7 @@ struct Weights<'a> {
     file: SafeTensors<'a>,
     device: Device,
     dtype: FloatDType,
+    kernel: EdmKernel,
 }
 
 impl Weights<'_> {
@@ -57,7 +58,15 @@ impl Weights<'_> {
 
     fn conv(&self, key: &str, cout: usize, cin: usize, k: usize, gain: f32) -> Result<Conv> {
         let data = self.normalized(&format!("{key}.weight"), &[cout, cin, k, k], gain)?;
-        Ok(Conv::from_oihw(data, cout, cin, k, &self.device, self.dtype))
+        Ok(Conv::from_oihw(
+            data,
+            cout,
+            cin,
+            k,
+            &self.device,
+            self.dtype,
+            self.kernel,
+        ))
     }
 
     // Small conditioning matrices run together in FP32 on Flex. This avoids
@@ -92,6 +101,7 @@ impl Weights<'_> {
                 1.,
                 &self.device,
                 self.dtype,
+                self.kernel,
             )?;
             let (sk, sk_s) = load_conv_split_in(
                 &self.file,
@@ -104,6 +114,7 @@ impl Weights<'_> {
                 1.,
                 &self.device,
                 self.dtype,
+                self.kernel,
             )?;
             Ok(Block {
                 a,
@@ -162,6 +173,7 @@ impl Block {
         skip_t: Option<CpuNhwc>,
         scale_bc: &[f32],
         encoder: bool,
+        padding: &mut Vec<f32>,
     ) -> Result<CpuNhwc> {
         if encoder {
             x.normalize_inplace();
@@ -171,19 +183,19 @@ impl Block {
                 let s = skip_t.expect("coarse decoder skip");
                 let xa = x.mp_silu_scaled(1.0);
                 let sa = s.mp_silu_scaled(1.0);
-                let y0_x = self.a.apply_cpu(&xa)?;
-                let y0_s = a_s.apply_cpu(&sa)?;
+                let y0_x = self.a.apply_cpu(&xa, padding)?;
+                let y0_s = a_s.apply_cpu(&sa, padding)?;
                 let y_act = y0_x.add_film_silu(Some(&y0_s), scale_bc);
-                let xp = sk_x.apply_cpu(&x)?;
-                let xs = sk_s.apply_cpu(&s)?;
+                let xp = sk_x.apply_cpu(&x, padding)?;
+                let xs = sk_s.apply_cpu(&s, padding)?;
                 (y_act, xp, Some(xs))
             } else {
                 let xa = x.mp_silu_scaled(1.0);
-                let y0 = self.a.apply_cpu(&xa)?;
+                let y0 = self.a.apply_cpu(&xa, padding)?;
                 let y_act = y0.add_film_silu(None, scale_bc);
                 (y_act, x, None)
             };
-        let y = self.b.apply_cpu(&y_act)?;
+        let y = self.b.apply_cpu(&y_act, padding)?;
         Ok(CpuNhwc::mp_sum_03_fused(
             &x_proj,
             x_proj_s.as_ref(),
@@ -223,11 +235,23 @@ pub struct Inputs {
 
 impl Coarse {
     pub fn load(path: &Path, device: Device, dtype: FloatDType) -> Result<Self> {
+        let kernel = crate::EdmKernels::preferred(&device, dtype).coarse;
+        Self::load_with_kernel(path, device, dtype, kernel)
+    }
+
+    pub fn load_with_kernel(
+        path: &Path,
+        device: Device,
+        dtype: FloatDType,
+        kernel: EdmKernel,
+    ) -> Result<Self> {
+        kernel.validate(&device, dtype)?;
         let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
         let w = Weights {
             file: SafeTensors::deserialize(&bytes)?,
             device: device.clone(),
             dtype,
+            kernel,
         };
         ensure!(
             w.file.len() == 54,
@@ -276,6 +300,7 @@ impl Coarse {
             1.,
             &device,
             dtype,
+            kernel,
         )?;
         Ok(Self {
             device,
@@ -424,22 +449,22 @@ impl Coarse {
         fixed_feat: &CpuNhwc,
         scales: &[f32],
         step: usize,
-        b: usize,
+        padding: &mut Vec<f32>,
     ) -> Result<Vec<f32>> {
-        let mut x = self.stem_x.apply_cpu(x0)?;
+        let mut x = self.stem_x.apply_cpu(x0, padding)?;
         x.add_inplace(fixed_feat);
         let mut skips = vec![x.clone()];
-        let blk_len = b * WIDTH;
+        let blk_len = x0.b * WIDTH;
         let step_base = step * BLOCKS * blk_len;
         for (i, block) in self.blocks.iter().enumerate() {
             let off = step_base + i * blk_len;
             let skip = block.skip.is_some().then(|| skips.pop().unwrap());
-            x = block.apply_cpu(x, skip, &scales[off..off + blk_len], i < 2)?;
+            x = block.apply_cpu(x, skip, &scales[off..off + blk_len], i < 2, padding)?;
             if i < 2 {
                 skips.push(x.clone());
             }
         }
-        Ok(self.out.apply_cpu(&x)?.to_nchw())
+        Ok(self.out.apply_cpu(&x, padding)?.to_nchw())
     }
 
     fn forward_cpu(&self, input: Inputs) -> Result<Tensor<4>> {
@@ -452,7 +477,8 @@ impl Coarse {
 
         // Pre-pack condition + trailing 1.0 channel and run stem_cond ONCE across all 20 steps.
         let cond_ones = CpuNhwc::from_nchw_with_ones(&cond_nchw, b, 5, SIDE, SIDE);
-        let fixed_feat = self.stem_cond.apply_cpu(&cond_ones)?;
+        let mut padding = Vec::new();
+        let fixed_feat = self.stem_cond.apply_cpu(&cond_ones, &mut padding)?;
 
         let mut sample: Vec<f32> = noise.iter().map(|&v| v * sigmas[0]).collect();
         let mut previous: Option<Vec<f32>> = None;
@@ -479,7 +505,7 @@ impl Coarse {
                     }
                 }
             }
-            let output = self.predict_cpu(&x_nhwc, &fixed_feat, &scales, i, b)?;
+            let output = self.predict_cpu(&x_nhwc, &fixed_feat, &scales, i, &mut padding)?;
 
             let c_sample = DATA * DATA / denom;
             let c_out = s * DATA / denom.sqrt();

@@ -4,11 +4,9 @@
 //!   permutes around `conv2d` / `cat` / channel RMS norm), pre-packs conv
 //!   weights to OHWI once at load time, and splits decoder skip convolutions
 //!   along input channels so `Tensor::cat` never runs in the decoder.
-//! - On Flex CPU: runs activations in contiguous NHWC (`[B, H, W, C]`), builds
-//!   3×3 `im2col` with 3 contiguous row copies per interior pixel, dispatches
-//!   every convolution as `[B*H*W, K] @ [K, Cout]` through Burn Flex's
-//!   multi-threaded AVX2/FMA `gemm` (~190 GFLOP/s on 4 Haswell cores), and
-//!   fuses elementwise passes with Rayon.
+//! - On Flex CPU: contiguous NHWC (`[B, H, W, C]`), Rayon elementwise passes
+//!   and either 3×3 `im2col` + Flex matmul or the shared direct CPU kernel.
+//!   1×1 projections always use matrix multiplication.
 use crate::file;
 use anyhow::{Context, Result};
 use burn::tensor::{
@@ -374,6 +372,20 @@ impl CpuNhwc {
     }
 }
 
+/// Row count in one 3×3 Flex matrix multiplication. Keep large workspaces
+/// inside L3 without fragmenting small Base batch-one layers.
+pub(crate) fn im2col_strip_rows(x: &CpuNhwc) -> usize {
+    const SPLIT_THRESHOLD_BYTES: usize = 10 << 20;
+    const TARGET_STRIP_BYTES: usize = 5 << 20;
+    let rows = x.b * x.h;
+    let bytes = x.w * x.c * 9 * size_of::<f32>();
+    if rows * bytes <= SPLIT_THRESHOLD_BYTES {
+        rows
+    } else {
+        (TARGET_STRIP_BYTES / bytes).max(1)
+    }
+}
+
 /// NHWC 3×3 pad=1 im2col for a contiguous slice of `(batch, y)` rows `[row_start..row_end)`
 /// into `[n_rows * W, 9 * Cin]`, zeroing only border taps so interior pixels are written once
 /// via 3 contiguous `copy_from_slice` calls and stay L3-cache resident for `gemm`.
@@ -426,7 +438,74 @@ pub fn im2col_nhwc_3x3_rows(x: &CpuNhwc, row_start: usize, row_end: usize) -> Ve
     col
 }
 
+/// CPU kernel for Coarse and Base. Direct applies to supported 3×3 shapes
+/// only; the two paths use the same normalized weights and skip splits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EdmKernel {
+    Matmul,
+    Direct,
+}
+
+/// Resolve the two CPU choices together so the cache records the paths
+/// actually used. CUDA ignores both and keeps its tensor implementation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdmKernels {
+    pub coarse: EdmKernel,
+    pub base: EdmKernel,
+}
+
+impl EdmKernels {
+    pub fn preferred(device: &Device, dtype: FloatDType) -> Self {
+        if !EdmKernel::supports_direct(device, dtype) {
+            return Self::both(EdmKernel::Matmul);
+        }
+        // The small Base layers benefit less from direct convolution. Without
+        // parallel rows the existing matrix kernel wins on the tested Xeon.
+        Self {
+            coarse: EdmKernel::Direct,
+            base: if rayon::current_num_threads() == 1 {
+                EdmKernel::Matmul
+            } else {
+                EdmKernel::Direct
+            },
+        }
+    }
+
+    pub fn both(kernel: EdmKernel) -> Self {
+        Self {
+            coarse: kernel,
+            base: kernel,
+        }
+    }
+}
+
+impl EdmKernel {
+    fn supports_direct(device: &Device, dtype: FloatDType) -> bool {
+        *device == Device::flex() && dtype == FloatDType::F32 && Self::direct_available()
+    }
+
+    pub(crate) fn validate(self, device: &Device, dtype: FloatDType) -> Result<()> {
+        anyhow::ensure!(
+            self == Self::Matmul || Self::supports_direct(device, dtype),
+            "direct EDM convolution requires FP32 on an x86-64 CPU with AVX2 and FMA"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn direct_available() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+}
+
 enum ConvImpl {
+    #[cfg(target_arch = "x86_64")]
+    Direct(crate::direct::Conv),
     Gpu {
         weight: Tensor<4>,
         pad: usize,
@@ -450,6 +529,7 @@ impl Conv {
         k: usize,
         device: &Device,
         dtype: FloatDType,
+        kernel: EdmKernel,
     ) -> Self {
         let kk = k * k;
         if *device != Device::flex() {
@@ -468,6 +548,12 @@ impl Conv {
                 .permute([0, 3, 1, 2]);
             Self(ConvImpl::Gpu { weight, pad: k / 2 })
         } else {
+            #[cfg(target_arch = "x86_64")]
+            if kernel == EdmKernel::Direct && k == 3 && crate::direct::Conv::supports(cin, cout) {
+                return Self(ConvImpl::Direct(crate::direct::Conv::new(&data, cin, cout)));
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            debug_assert_eq!(kernel, EdmKernel::Matmul);
             // Pack [K, Cout] with K = (ky*k + kx)*cin + ci so im2col_nhwc_3x3 matches directly.
             let k_total = kk * cin;
             let mut kn = vec![0.0_f32; k_total * cout];
@@ -491,6 +577,8 @@ impl Conv {
 
     pub fn dtype(&self) -> DType {
         match &self.0 {
+            #[cfg(target_arch = "x86_64")]
+            ConvImpl::Direct(_) => DType::F32,
             ConvImpl::Gpu { weight, .. } => weight.dtype(),
             ConvImpl::Cpu { weight_kn, .. } => weight_kn.dtype(),
         }
@@ -504,12 +592,16 @@ impl Conv {
                 None,
                 ConvOptions::new([1; 2], [*pad; 2], [1; 2], 1),
             ),
-            ConvImpl::Cpu { .. } => unreachable!("GPU conv called on CPU weights"),
+            _ => unreachable!("GPU conv called on CPU weights"),
         }
     }
 
-    pub fn apply_cpu(&self, x: &CpuNhwc) -> Result<CpuNhwc> {
+    pub fn apply_cpu(&self, x: &CpuNhwc, padding: &mut Vec<f32>) -> Result<CpuNhwc> {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = padding;
         match &self.0 {
+            #[cfg(target_arch = "x86_64")]
+            ConvImpl::Direct(conv) => Ok(conv.apply(x, padding)),
             ConvImpl::Cpu {
                 weight_kn,
                 cout,
@@ -537,13 +629,8 @@ impl Conv {
                     });
                 }
                 debug_assert_eq!(*k, 3);
-                let row_col_bytes = x.w * *cin * 9 * 4;
-                let total_col_bytes = total_rows * row_col_bytes;
-                // Keep large im2col workspaces (Coarse 18.9 MiB, Base b>=4 38-57 MiB)
-                // inside L3 cache without fragmenting small Base b=1 layers (<=9.4 MiB).
-                const SPLIT_THRESHOLD_BYTES: usize = 10 << 20;
-                const TARGET_STRIP_BYTES: usize = 5 << 20;
-                if total_col_bytes <= SPLIT_THRESHOLD_BYTES {
+                let strip_rows = im2col_strip_rows(x);
+                if strip_rows == total_rows {
                     let col = im2col_nhwc_3x3_rows(x, 0, total_rows);
                     let lhs = Tensor::<2>::from_data(
                         TensorData::new(col, [total_rows * x.w, *cin * 9]),
@@ -561,7 +648,6 @@ impl Conv {
                         c: *cout,
                     });
                 }
-                let strip_rows = (TARGET_STRIP_BYTES / row_col_bytes.max(1)).clamp(1, total_rows);
                 let mut data = Vec::with_capacity(total_rows * x.w * *cout);
                 let mut row = 0;
                 while row < total_rows {
@@ -604,6 +690,7 @@ pub fn load_conv_split_in(
     scale_b: f32,
     device: &Device,
     dtype: FloatDType,
+    kernel: EdmKernel,
 ) -> Result<(Conv, Conv)> {
     let cin = cin_a + cin_b;
     let data = normalize_mp_weight(file, &format!("{key}.weight"), &[cout, cin, k, k], 1.)?;
@@ -626,7 +713,10 @@ pub fn load_conv_split_in(
         }
     }
     Ok((
-        Conv::from_oihw(da, cout, cin_a, k, device, dtype),
-        Conv::from_oihw(db, cout, cin_b, k, device, dtype),
+        Conv::from_oihw(da, cout, cin_a, k, device, dtype, kernel),
+        Conv::from_oihw(db, cout, cin_b, k, device, dtype, kernel),
     ))
 }
+
+#[cfg(test)]
+include!("edm_test.rs");

@@ -38,6 +38,7 @@ pub fn weights_recipe(
 }
 
 pub struct CacheSpec {
+    pub edm_kernels: oxi_runner::EdmKernels,
     pub root: PathBuf,
     pub seed: u64,
     pub model: String,
@@ -68,8 +69,10 @@ impl TileCache {
         // orders on two hosts. Keep their cached tiles and plans separate.
         if spec.device == "cpu" {
             h.update(format!(
-                "decoder={:?}",
-                oxi_runner::decoder::CpuKernel::preferred()
+                "decoder={:?};coarse={:?};base={:?}",
+                oxi_runner::decoder::CpuKernel::preferred(),
+                spec.edm_kernels.coarse,
+                spec.edm_kernels.base
             ));
         }
         let sig_input = json!({
@@ -271,8 +274,11 @@ fn store_file_atomic(path: &Path, body: &[u8], overwrite: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    include!("tile_cache_test.rs");
+
     fn test_spec(root: PathBuf) -> CacheSpec {
         CacheSpec {
+            edm_kernels: oxi_runner::EdmKernels::both(oxi_runner::EdmKernel::Matmul),
             root,
             seed: 42,
             model: "xandergos/terrain-diffusion-30m".into(),

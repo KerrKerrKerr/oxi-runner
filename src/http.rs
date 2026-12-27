@@ -1131,6 +1131,7 @@ pub fn serve(
     base_path: &Path,
     backend: Backend,
     precision: Precision,
+    edm_kernels: oxi_runner::EdmKernels,
 ) -> Result<()> {
     let is_cuda = !matches!(backend, Backend::Cpu);
     let device_str = if is_cuda { "cuda" } else { "cpu" };
@@ -1169,6 +1170,7 @@ pub fn serve(
         let recipe_hash = weights_recipe(decoder_path, coarse_path, base_path)?;
         let planner_fingerprint = format!("{:x}", Sha256::digest(PLANNER_FINGERPRINT_TAG));
         let mut tc = TileCache::new(CacheSpec {
+            edm_kernels,
             root: cache_root.clone(),
             seed: opts.seed,
             model: "standalone".to_owned(),
@@ -1276,6 +1278,7 @@ pub fn managed(
     coarse_path: &Path,
     base_path: &Path,
     backend: Backend,
+    edm_kernels: oxi_runner::EdmKernels,
 ) -> Result<()> {
     let is_cuda = !matches!(backend, Backend::Cpu);
     let device_str = if is_cuda { "cuda" } else { "cpu" };
@@ -1367,6 +1370,7 @@ pub fn managed(
         let recipe_hash = weights_recipe(decoder_path, coarse_path, base_path)?;
         let planner_fingerprint = format!("{:x}", Sha256::digest(PLANNER_FINGERPRINT_TAG));
         Some(TileCache::new(CacheSpec {
+            edm_kernels,
             root: PathBuf::from(cache_root),
             seed: opts.seed,
             model: opts.model.clone(),

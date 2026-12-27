@@ -5,7 +5,7 @@
 //! checkpoint, so one loader runs `64L2`, `96L2`, `128L3`, `192L1`, and the
 //! upstream `192L3` teacher checkpoint identically.
 use crate::{
-    Stage,
+    EdmKernel, Stage,
     edm::{
         Conv, CpuNhwc, cat_channels, load_conv_split_in, mp_concat_scales, mp_silu, mp_sum_03,
         normalize_channels, normalize_dim, normalize_mp_weight,
@@ -98,14 +98,14 @@ impl Attention {
         self.proj.apply_gpu(out)
     }
 
-    fn apply_cpu(&self, x: &CpuNhwc) -> Result<CpuNhwc> {
+    fn apply_cpu(&self, x: &CpuNhwc, padding: &mut Vec<f32>) -> Result<CpuNhwc> {
         let (b, h, w, c) = (x.b, x.h, x.w, x.c);
         let n = h * w;
         let nh = self.num_heads;
         let d = c / nh;
         let scale = (d as f32).sqrt().recip();
         let inv_d = 1.0 / d as f32;
-        let y = self.qkv.apply_cpu(x)?; // [b, h, w, 3*c] with channel layout [nh, d, 3]
+        let y = self.qkv.apply_cpu(x, padding)?; // [b, h, w, 3*c] with channel layout [nh, d, 3]
         let mut out_data = vec![0.0_f32; b * n * c];
 
         let mut q = vec![0.0_f32; n * d];
@@ -178,7 +178,7 @@ impl Attention {
             w,
             c,
         };
-        self.proj.apply_cpu(&ctx)
+        self.proj.apply_cpu(&ctx, padding)
     }
 }
 
@@ -250,7 +250,13 @@ impl Block {
         x.clamp(-256., 256.)
     }
 
-    fn apply_cpu(&self, x: CpuNhwc, skip: Option<CpuNhwc>, scale_bc: &[f32]) -> Result<CpuNhwc> {
+    fn apply_cpu(
+        &self,
+        x: CpuNhwc,
+        skip: Option<CpuNhwc>,
+        scale_bc: &[f32],
+        padding: &mut Vec<f32>,
+    ) -> Result<CpuNhwc> {
         let mut x = match self.resample {
             Resample::Keep => x,
             Resample::Down => x.resample_down(),
@@ -258,7 +264,7 @@ impl Block {
         };
         if self.encoder {
             if let Some(proj) = &self.conv_skip {
-                x = proj.apply_cpu(&x)?;
+                x = proj.apply_cpu(&x, padding)?;
             }
             x.normalize_inplace();
         }
@@ -266,30 +272,34 @@ impl Block {
             let s = skip.expect("decoder skip tensor");
             let xa = x.mp_silu_scaled(sp.sx);
             let sa = s.mp_silu_scaled(sp.ss);
-            let y0_x = self.conv_res0.apply_cpu(&xa)?;
-            let y0_s = sp.conv_res0_s.apply_cpu(&sa)?;
+            let y0_x = self.conv_res0.apply_cpu(&xa, padding)?;
+            let y0_s = sp.conv_res0_s.apply_cpu(&sa, padding)?;
             let y_act = y0_x.add_film_silu(Some(&y0_s), scale_bc);
-            let xp = self.conv_skip.as_ref().expect("skip proj").apply_cpu(&x)?;
-            let xs = sp.conv_skip_s.apply_cpu(&s)?;
+            let xp = self
+                .conv_skip
+                .as_ref()
+                .expect("skip proj")
+                .apply_cpu(&x, padding)?;
+            let xs = sp.conv_skip_s.apply_cpu(&s, padding)?;
             (y_act, xp, Some(xs))
         } else {
             let xa = x.mp_silu_scaled(1.0);
-            let y0 = self.conv_res0.apply_cpu(&xa)?;
+            let y0 = self.conv_res0.apply_cpu(&xa, padding)?;
             let y_act = y0.add_film_silu(None, scale_bc);
             let xp = if !self.encoder
                 && let Some(proj) = &self.conv_skip
             {
-                proj.apply_cpu(&x)?
+                proj.apply_cpu(&x, padding)?
             } else {
                 x
             };
             (y_act, xp, None)
         };
-        let y = self.conv_res1.apply_cpu(&y_act)?;
+        let y = self.conv_res1.apply_cpu(&y_act, padding)?;
         let has_attn = self.attn.is_some();
         let mut out = CpuNhwc::mp_sum_03_fused(&x_proj, x_proj_s.as_ref(), &y, !has_attn);
         if let Some(attn) = &self.attn {
-            let a = attn.apply_cpu(&out)?;
+            let a = attn.apply_cpu(&out, padding)?;
             out = CpuNhwc::mp_sum_03_fused(&out, None, &a, true);
         }
         Ok(out)
@@ -300,6 +310,7 @@ struct Loader<'a> {
     file: SafeTensors<'a>,
     device: Device,
     dtype: FloatDType,
+    kernel: EdmKernel,
     used: usize,
 }
 
@@ -324,8 +335,21 @@ impl Loader<'_> {
 
     fn conv(&mut self, key: &str, cout: usize, cin: usize, k: usize, gain: f32) -> Result<Conv> {
         self.used += 1;
-        let data = normalize_mp_weight(&self.file, &format!("{key}.weight"), &[cout, cin, k, k], gain)?;
-        Ok(Conv::from_oihw(data, cout, cin, k, &self.device, self.dtype))
+        let data = normalize_mp_weight(
+            &self.file,
+            &format!("{key}.weight"),
+            &[cout, cin, k, k],
+            gain,
+        )?;
+        Ok(Conv::from_oihw(
+            data,
+            cout,
+            cin,
+            k,
+            &self.device,
+            self.dtype,
+            self.kernel,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -351,6 +375,7 @@ impl Loader<'_> {
             scale_b,
             &self.device,
             self.dtype,
+            self.kernel,
         )
     }
 
@@ -467,11 +492,32 @@ pub struct BaseModel {
 
 impl BaseModel {
     pub fn load(path: &Path, device: Device, dtype: FloatDType) -> Result<Self> {
+        let kernel = crate::EdmKernels::preferred(&device, dtype).base;
+        Self::load_with_kernel(path, device, dtype, kernel)
+    }
+
+    pub fn load_with_kernel(
+        path: &Path,
+        device: Device,
+        dtype: FloatDType,
+        kernel: EdmKernel,
+    ) -> Result<Self> {
+        kernel.validate(&device, dtype)?;
         let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
-        Self::from_safetensors_bytes(&bytes, device, dtype)
+        Self::load_bytes(&bytes, device, dtype, kernel)
     }
 
     pub fn from_safetensors_bytes(bytes: &[u8], device: Device, dtype: FloatDType) -> Result<Self> {
+        let kernel = crate::EdmKernels::preferred(&device, dtype).base;
+        Self::load_bytes(bytes, device, dtype, kernel)
+    }
+
+    fn load_bytes(
+        bytes: &[u8],
+        device: Device,
+        dtype: FloatDType,
+        kernel: EdmKernel,
+    ) -> Result<Self> {
         let file = SafeTensors::deserialize(bytes)?;
         let non_logvar = file
             .names()
@@ -482,6 +528,7 @@ impl BaseModel {
             file,
             device: device.clone(),
             dtype,
+            kernel,
             used: 0,
         };
 
@@ -766,14 +813,15 @@ impl BaseModel {
         let x_nchw = input.x.try_into_vec_as::<f32>()?;
         let scales = input.scales.try_into_vec_as::<f32>()?;
         let x0 = CpuNhwc::from_nchw_with_ones(&x_nchw, b, CHANNELS, SIDE, SIDE);
-        let mut x = self.stem.apply_cpu(&x0)?;
+        let mut padding = Vec::new();
+        let mut x = self.stem.apply_cpu(&x0, &mut padding)?;
         let mut skips = Vec::with_capacity(self.enc_blocks.len() + 1);
         skips.push(x.clone());
 
         for block in &self.enc_blocks {
             let start = block.scale_offset * b;
             let len = block.out_channels * b;
-            x = block.apply_cpu(x, None, &scales[start..start + len])?;
+            x = block.apply_cpu(x, None, &scales[start..start + len], &mut padding)?;
             skips.push(x.clone());
         }
         for block in &self.dec_blocks {
@@ -783,10 +831,10 @@ impl BaseModel {
                 .map(|_| skips.pop().expect("skip stack balanced"));
             let start = block.scale_offset * b;
             let len = block.out_channels * b;
-            x = block.apply_cpu(x, skip, &scales[start..start + len])?;
+            x = block.apply_cpu(x, skip, &scales[start..start + len], &mut padding)?;
         }
         debug_assert!(skips.is_empty());
-        let out = self.out_conv.apply_cpu(&x)?;
+        let out = self.out_conv.apply_cpu(&x, &mut padding)?;
         Ok(Tensor::<4>::from_data(
             TensorData::new(out.to_nchw(), [b, CHANNELS, SIDE, SIDE]),
             &self.device,

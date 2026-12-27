@@ -59,10 +59,21 @@ fn attention_channel_interleave_and_norm_match_unet_block() {
         0., 1., // ch 5: d1,v
     ];
     let proj_w = vec![1., 0., 0., 1.];
+    let conv = |w, cout| {
+        Conv::from_oihw(
+            w,
+            cout,
+            2,
+            1,
+            &Device::flex(),
+            FloatDType::F32,
+            EdmKernel::Matmul,
+        )
+    };
     let attn = Attention {
         num_heads: 1,
-        qkv: Conv::from_oihw(qkv_w, 6, 2, 1, &Device::flex(), FloatDType::F32),
-        proj: Conv::from_oihw(proj_w, 2, 2, 1, &Device::flex(), FloatDType::F32),
+        qkv: conv(qkv_w, 6),
+        proj: conv(proj_w, 2),
     };
     // NCHW [1,2,1,2] = [3, 0, 0, 4] -> NHWC [1,1,2,2] = [3, 0, 0, 4]
     let x = CpuNhwc {
@@ -72,7 +83,7 @@ fn attention_channel_interleave_and_norm_match_unet_block() {
         w: 2,
         c: 2,
     };
-    let out = attn.apply_cpu(&x).unwrap().to_nchw();
+    let out = attn.apply_cpu(&x, &mut Vec::new()).unwrap().to_nchw();
     assert_eq!(out.len(), 4);
     assert!(out.iter().all(|v| v.is_finite()));
     let w_hi = (2_f32.sqrt()).exp() / (1. + (2_f32.sqrt()).exp());

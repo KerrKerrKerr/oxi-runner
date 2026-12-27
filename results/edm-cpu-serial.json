@@ -1,0 +1,163 @@
+{
+  "start_utc": "2026-12-27T16:38:14.495269+00:00",
+  "seed": 3418907665,
+  "cases": [
+    {
+      "model": "coarse",
+      "threads": 1,
+      "batch": 1,
+      "affinity": [
+        0
+      ],
+      "input_sha256": "9e539692c2f16ea9f913fa6d0c561911651ccbb06f7f8160c4e90dce12bfc507",
+      "reference_sha256": "0f4131db441cff17d7743c52af680c9418f9077f5fc51d2b35d32c8dea740dc7",
+      "results": {
+        "matmul": {
+          "times_ms": [
+            14965.878611,
+            14839.381114
+          ],
+          "first_ms": [
+            14586.984378000001,
+            14839.591337
+          ],
+          "init_ms": [
+            53.232484,
+            58.685854
+          ],
+          "rss_mib": 48.6953125,
+          "max_error": 0,
+          "byte_identical": true,
+          "median_ms": 14902.6298625,
+          "windows_per_s": 0.06710225035624984
+        },
+        "direct": {
+          "times_ms": [
+            13178.034244999999,
+            13205.070628
+          ],
+          "first_ms": [
+            13187.284818,
+            13426.101999
+          ],
+          "init_ms": [
+            47.586811,
+            47.880274
+          ],
+          "rss_mib": 50.7109375,
+          "max_error": 0,
+          "byte_identical": true,
+          "median_ms": 13191.552436499998,
+          "windows_per_s": 0.07580608914786086
+        }
+      }
+    },
+    {
+      "model": "64L2",
+      "threads": 1,
+      "batch": 4,
+      "affinity": [
+        0
+      ],
+      "input_sha256": "ba3095d4197fe523e354e9977580bb8715ad4884e20ef8050c50b3b380b192ca",
+      "reference_sha256": "14a2491088f5efe6dcb9609dced41e2b2e491756c5e67b292171d42e7d246ed6",
+      "results": {
+        "matmul": {
+          "times_ms": [
+            2435.7681749999997,
+            2380.233867
+          ],
+          "first_ms": [
+            2488.700412,
+            2366.319906
+          ],
+          "init_ms": [
+            310.189496,
+            275.28801000000004
+          ],
+          "rss_mib": 156.3828125,
+          "max_error": 0,
+          "byte_identical": true,
+          "median_ms": 2408.001021,
+          "windows_per_s": 1.6611288637821553
+        },
+        "direct": {
+          "times_ms": [
+            2484.383281,
+            2452.850018
+          ],
+          "first_ms": [
+            2578.333726,
+            2543.3929270000003
+          ],
+          "init_ms": [
+            250.37266200000002,
+            252.039884
+          ],
+          "rss_mib": 163.6484375,
+          "max_error": 0,
+          "byte_identical": true,
+          "median_ms": 2468.6166494999998,
+          "windows_per_s": 1.6203406878950488
+        }
+      }
+    },
+    {
+      "model": "96L2",
+      "threads": 1,
+      "batch": 4,
+      "affinity": [
+        0
+      ],
+      "input_sha256": "ba3095d4197fe523e354e9977580bb8715ad4884e20ef8050c50b3b380b192ca",
+      "reference_sha256": "7620c77e31de9e28b169001626ca370463e06be7f66232de0319dae634cb3f90",
+      "results": {
+        "matmul": {
+          "times_ms": [
+            4780.133732,
+            4832.52218
+          ],
+          "first_ms": [
+            4792.639746,
+            4929.8300739999995
+          ],
+          "init_ms": [
+            617.333547,
+            607.24928
+          ],
+          "rss_mib": 293.18359375,
+          "max_error": 0,
+          "byte_identical": true,
+          "median_ms": 4806.327956,
+          "windows_per_s": 0.8322361762697826
+        },
+        "direct": {
+          "times_ms": [
+            5447.044782,
+            5549.023267
+          ],
+          "first_ms": [
+            5515.665169,
+            5267.069589
+          ],
+          "init_ms": [
+            516.318807,
+            483.90002799999996
+          ],
+          "rss_mib": 303.62109375,
+          "max_error": 0,
+          "byte_identical": true,
+          "median_ms": 5498.0340245,
+          "windows_per_s": 0.7275327839324833
+        }
+      }
+    }
+  ],
+  "exe_sha256": "24ea503123fbbc575b948353b8500773ae68778bc8a168528761ff320860af4b",
+  "weights_sha256": {
+    "coarse": "f88cdc26c70a2c73ee4c91088b8cec3f45202fc452682ac759554b099c5c2f33",
+    "64L2": "c587a1405234dd340aab585a43eea8c191894e896267dfe4df41ef291e09cc2a",
+    "96L2": "1629369efd93b31077f9674761632b1d054659074b24daab2596e7a09be5b5ed"
+  },
+  "end_utc": "2026-12-27T16:41:12.201617+00:00"
+}

@@ -23,6 +23,7 @@ fn mpconv_uses_global_rms_and_per_filter_fan_in() {
         file: SafeTensors::deserialize(&bytes).unwrap(),
         device: Device::flex(),
         dtype: FloatDType::F32,
+        kernel: EdmKernel::Matmul,
     };
     let w = weights.normalized("w", &[2, 2], -2.).unwrap();
     let scale = -2. / (2_f32.sqrt() * 2.5001);

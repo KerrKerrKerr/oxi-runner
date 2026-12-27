@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use burn::tensor::{Device, FloatDType};
 use clap::{Parser, Subcommand, ValueEnum};
 use oxi_runner::{
-    Stage,
+    EdmKernel, EdmKernels, Stage,
     base::BaseModel,
     coarse::Coarse,
     decoder::{CpuKernel, Decoder},
@@ -45,6 +45,9 @@ struct Args {
     device: Backend,
     #[arg(long, value_enum, default_value = "fp32")]
     dtype: Precision,
+    /// CPU Coarse and Base 3×3 convolution override (default: auto by CPU and thread count).
+    #[arg(long, value_enum)]
+    edm_kernel: Option<EdmKernel>,
     #[command(subcommand)]
     command: Mode,
 }
@@ -120,6 +123,12 @@ fn require_weights(weights: Option<PathBuf>) -> Result<PathBuf> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    ensure!(
+        args.edm_kernel.is_none()
+            || (matches!(args.device, Backend::Cpu)
+                && !matches!(args.command, Mode::Bench { .. } | Mode::Decode { .. })),
+        "--edm-kernel requires CPU Coarse or Base inference"
+    );
     #[cfg(feature = "http")]
     if matches!(args.command, Mode::Managed { .. } | Mode::Serve(_))
         && std::env::var_os("RAYON_NUM_THREADS").is_none()
@@ -142,6 +151,9 @@ fn main() -> Result<()> {
         Precision::Fp32 => FloatDType::F32,
         Precision::Fp16 => FloatDType::F16,
     };
+    let kernels = args
+        .edm_kernel
+        .map_or_else(|| EdmKernels::preferred(&device, dtype), EdmKernels::both);
     let (paths, output, warmup, runs, graph, cpu_kernel) = match args.command {
         Mode::Base {
             input,
@@ -161,7 +173,7 @@ fn main() -> Result<()> {
                     "refusing to overwrite inputs"
                 );
             }
-            let model = BaseModel::load(&weights, device.clone(), dtype)?;
+            let model = BaseModel::load_with_kernel(&weights, device.clone(), dtype, kernels.base)?;
             model.sync()?;
             let init_ms = elapsed(started);
             let bytes = std::fs::read(&input).with_context(|| input.display().to_string())?;
@@ -254,6 +266,7 @@ fn main() -> Result<()> {
                 "{}",
                 json!({
                     "backend": "burn",
+                    "edm_kernel": matches!(args.device, Backend::Cpu).then_some(kernels.base),
                     "device": format!("{:?}", args.device),
                     "dtype": format!("{:?}", args.dtype).to_lowercase(),
                     "graph": graph,
@@ -295,7 +308,7 @@ fn main() -> Result<()> {
                 output != input && output != weights,
                 "refusing to overwrite inputs"
             );
-            let model = Coarse::load(&weights, device.clone(), dtype)?;
+            let model = Coarse::load_with_kernel(&weights, device.clone(), dtype, kernels.coarse)?;
             let bytes = std::fs::read(&input).with_context(|| input.display().to_string())?;
             let data = SafeTensors::deserialize(&bytes)?;
             let noise_one = file::floats(&data, "noise", &[1, 6, 64, 64])?;
@@ -355,6 +368,7 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 json!({
+                    "edm_kernel": matches!(args.device, Backend::Cpu).then_some(kernels.coarse),
                     "init_ms": init_ms,
                     "first_ms": first_ms,
                     "times_ms": times,
@@ -391,8 +405,9 @@ fn main() -> Result<()> {
             let (decoder_path, coarse_path, base_path) =
                 opts.resolve_weights(args.weights.as_deref())?;
             let model = Decoder::load(&decoder_path, device.clone(), dtype)?;
-            let coarse = Coarse::load(&coarse_path, device.clone(), dtype)?;
-            let base = BaseModel::load(&base_path, device, dtype)?;
+            let coarse =
+                Coarse::load_with_kernel(&coarse_path, device.clone(), dtype, kernels.coarse)?;
+            let base = BaseModel::load_with_kernel(&base_path, device, dtype, kernels.base)?;
             model.sync()?;
             return http::serve(
                 opts,
@@ -404,6 +419,7 @@ fn main() -> Result<()> {
                 &base_path,
                 args.device,
                 args.dtype,
+                kernels,
             );
         }
         #[cfg(feature = "http")]
@@ -412,8 +428,9 @@ fn main() -> Result<()> {
             let coarse_path = opts.coarse_path();
             let base_path = http::resolve_base_weights(opts.base_weights.as_deref());
             let decoder = Decoder::load(&weights, device.clone(), dtype)?;
-            let coarse = Coarse::load(&coarse_path, device.clone(), dtype)?;
-            let base = BaseModel::load(&base_path, device, dtype)?;
+            let coarse =
+                Coarse::load_with_kernel(&coarse_path, device.clone(), dtype, kernels.coarse)?;
+            let base = BaseModel::load_with_kernel(&base_path, device, dtype, kernels.base)?;
             decoder.sync()?;
             return http::managed(
                 opts,
@@ -424,6 +441,7 @@ fn main() -> Result<()> {
                 &coarse_path,
                 &base_path,
                 args.device,
+                kernels,
             );
         }
     };

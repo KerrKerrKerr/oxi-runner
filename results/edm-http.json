@@ -1,0 +1,100 @@
+{
+  "start_utc": "2026-12-27T16:34:18.807765+00:00",
+  "seed": 3418907665,
+  "affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "base": "64L2",
+  "exe_sha256": "24ea503123fbbc575b948353b8500773ae68778bc8a168528761ff320860af4b",
+  "weights_sha256": {
+    "coarse": "f88cdc26c70a2c73ee4c91088b8cec3f45202fc452682ac759554b099c5c2f33",
+    "64L2": "c587a1405234dd340aab585a43eea8c191894e896267dfe4df41ef291e09cc2a",
+    "decoder": "81cca6d4c1baecb4428e167213f6b3e74784675fa64577d4a87e59a537974db2"
+  },
+  "cases": [
+    {
+      "kernel": "matmul",
+      "wall_ms": 41455.7,
+      "coarse_ms": 21567.7,
+      "base_ms": 18688.7,
+      "decoder_ms": 1096.2,
+      "logs": [
+        "worldgen: tile #1 req=(187646,187646,187906,187906) 260x260 scale=1 src=plain wall=38537.9ms bytes=1216800 coarse=21567.7ms(win=4,hit/miss=8/4) latent=16198.5ms(win=74,base=16167.8ms,noise=28.7ms,cond=0.0ms,hit/miss=16/74) decode=761.2ms(win=4,model=733.4ms,noise=19.4ms,stitch=4.6ms,elev=2.4ms,hit/miss=0/4) climate=2.8ms cache=10.2/8192.0MiB unaccounted=7.7ms decoder_keys(new=4,repeat=0,pad=0,ram=0,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=4,ram=5,disk=0,evict=0,spill=0.0MiB)",
+        "worldgen: tile #2 req=(187646,187902,187906,188162) 260x260 scale=1 src=plain wall=2906.8ms bytes=1216800 coarse=0.0ms(win=0,hit/miss=12/0) latent=2527.6ms(win=12,base=2520.9ms,noise=6.4ms,cond=0.0ms,hit/miss=40/12) decode=375.4ms(win=2,model=362.8ms,noise=8.0ms,stitch=2.7ms,elev=1.3ms,hit/miss=4/2) climate=1.3ms cache=13.1/8192.0MiB unaccounted=2.5ms decoder_keys(new=2,repeat=0,pad=0,ram=4,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=2,ram=4,disk=0,evict=0,spill=0.0MiB)",
+        "worldgen: tile #3 req=(187646,188158,187906,188418) 260x260 scale=1 src=plain wall=6.0ms bytes=1216800 coarse=0.0ms(win=0,hit/miss=4/0) latent=0.0ms(win=0,base=0.0ms,noise=0.0ms,cond=0.0ms,hit/miss=16/0) decode=3.7ms(win=0,model=0.0ms,noise=0.0ms,stitch=2.2ms,elev=1.5ms,hit/miss=4/0) climate=1.5ms cache=13.1/8192.0MiB unaccounted=0.8ms decoder_keys(new=0,repeat=0,pad=0,ram=4,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=0,ram=0,disk=0,evict=0,spill=0.0MiB)",
+        "worldgen: tile #4 req=(187646,187646,187906,187906) 260x260 scale=1 src=plain wall=5.0ms bytes=1216800 coarse=0.0ms(win=0,hit/miss=4/0) latent=0.0ms(win=0,base=0.0ms,noise=0.0ms,cond=0.0ms,hit/miss=16/0) decode=3.0ms(win=0,model=0.0ms,noise=0.0ms,stitch=1.7ms,elev=1.3ms,hit/miss=4/0) climate=1.2ms cache=13.1/8192.0MiB unaccounted=0.8ms decoder_keys(new=0,repeat=0,pad=0,ram=4,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=0,ram=0,disk=0,evict=0,spill=0.0MiB)"
+      ],
+      "sha256": [
+        "77dda9016252fbb5599287052f7b2a05cd606caeee88fb6497386e58c86bc6e4",
+        "3be5614c680e84a1d6d2cff4cb93be96ac3b566a0bb3e6109c42101ce96d7a1a",
+        "fb15c0ac7945114e5a686151727240df6ce2673365e48f4eff5da573a37d5379",
+        "77dda9016252fbb5599287052f7b2a05cd606caeee88fb6497386e58c86bc6e4"
+      ]
+    },
+    {
+      "kernel": "direct",
+      "wall_ms": 21052.3,
+      "coarse_ms": 9777.1,
+      "base_ms": 10130.2,
+      "decoder_ms": 1045.5,
+      "logs": [
+        "worldgen: tile #1 req=(187646,187646,187906,187906) 260x260 scale=1 src=plain wall=19229.4ms bytes=1216800 coarse=9777.1ms(win=4,hit/miss=8/4) latent=8726.3ms(win=74,base=8697.0ms,noise=27.2ms,cond=0.0ms,hit/miss=16/74) decode=716.4ms(win=4,model=691.6ms,noise=19.9ms,stitch=2.1ms,elev=1.2ms,hit/miss=0/4) climate=1.5ms cache=10.2/8192.0MiB unaccounted=8.1ms decoder_keys(new=4,repeat=0,pad=0,ram=0,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=4,ram=5,disk=0,evict=0,spill=0.0MiB)",
+        "worldgen: tile #2 req=(187646,187902,187906,188162) 260x260 scale=1 src=plain wall=1810.2ms bytes=1216800 coarse=0.0ms(win=0,hit/miss=12/0) latent=1439.0ms(win=12,base=1433.2ms,noise=5.5ms,cond=0.0ms,hit/miss=40/12) decode=367.4ms(win=2,model=353.9ms,noise=9.4ms,stitch=1.9ms,elev=1.3ms,hit/miss=4/2) climate=1.4ms cache=13.1/8192.0MiB unaccounted=2.4ms decoder_keys(new=2,repeat=0,pad=0,ram=4,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=2,ram=4,disk=0,evict=0,spill=0.0MiB)",
+        "worldgen: tile #3 req=(187646,188158,187906,188418) 260x260 scale=1 src=plain wall=5.6ms bytes=1216800 coarse=0.0ms(win=0,hit/miss=4/0) latent=0.0ms(win=0,base=0.0ms,noise=0.0ms,cond=0.0ms,hit/miss=16/0) decode=3.4ms(win=0,model=0.0ms,noise=0.0ms,stitch=2.3ms,elev=1.1ms,hit/miss=4/0) climate=1.2ms cache=13.1/8192.0MiB unaccounted=1.0ms decoder_keys(new=0,repeat=0,pad=0,ram=4,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=0,ram=0,disk=0,evict=0,spill=0.0MiB)",
+        "worldgen: tile #4 req=(187646,187646,187906,187906) 260x260 scale=1 src=plain wall=7.1ms bytes=1216800 coarse=0.0ms(win=0,hit/miss=4/0) latent=0.0ms(win=0,base=0.0ms,noise=0.0ms,cond=0.0ms,hit/miss=16/0) decode=4.8ms(win=0,model=0.0ms,noise=0.0ms,stitch=3.5ms,elev=1.3ms,hit/miss=4/0) climate=1.3ms cache=13.1/8192.0MiB unaccounted=1.0ms decoder_keys(new=0,repeat=0,pad=0,ram=4,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=0,ram=0,disk=0,evict=0,spill=0.0MiB)"
+      ],
+      "sha256": [
+        "77dda9016252fbb5599287052f7b2a05cd606caeee88fb6497386e58c86bc6e4",
+        "3be5614c680e84a1d6d2cff4cb93be96ac3b566a0bb3e6109c42101ce96d7a1a",
+        "fb15c0ac7945114e5a686151727240df6ce2673365e48f4eff5da573a37d5379",
+        "77dda9016252fbb5599287052f7b2a05cd606caeee88fb6497386e58c86bc6e4"
+      ]
+    },
+    {
+      "kernel": "direct",
+      "wall_ms": 21262.1,
+      "coarse_ms": 9611.7,
+      "base_ms": 10428.8,
+      "decoder_ms": 1122.9,
+      "logs": [
+        "worldgen: tile #1 req=(187646,187646,187906,187906) 260x260 scale=1 src=plain wall=19397.2ms bytes=1216800 coarse=9611.7ms(win=4,hit/miss=8/4) latent=9005.7ms(win=74,base=8973.2ms,noise=30.5ms,cond=0.0ms,hit/miss=16/74) decode=771.2ms(win=4,model=749.4ms,noise=17.0ms,stitch=2.3ms,elev=1.2ms,hit/miss=0/4) climate=1.3ms cache=10.2/8192.0MiB unaccounted=7.3ms decoder_keys(new=4,repeat=0,pad=0,ram=0,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=4,ram=5,disk=0,evict=0,spill=0.0MiB)",
+        "worldgen: tile #2 req=(187646,187902,187906,188162) 260x260 scale=1 src=plain wall=1853.1ms bytes=1216800 coarse=0.0ms(win=0,hit/miss=12/0) latent=1461.8ms(win=12,base=1455.6ms,noise=5.9ms,cond=0.0ms,hit/miss=40/12) decode=387.3ms(win=2,model=373.5ms,noise=9.2ms,stitch=2.3ms,elev=1.8ms,hit/miss=4/2) climate=1.6ms cache=13.1/8192.0MiB unaccounted=2.3ms decoder_keys(new=2,repeat=0,pad=0,ram=4,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=2,ram=4,disk=0,evict=0,spill=0.0MiB)",
+        "worldgen: tile #3 req=(187646,188158,187906,188418) 260x260 scale=1 src=plain wall=5.4ms bytes=1216800 coarse=0.0ms(win=0,hit/miss=4/0) latent=0.0ms(win=0,base=0.0ms,noise=0.0ms,cond=0.0ms,hit/miss=16/0) decode=2.9ms(win=0,model=0.0ms,noise=0.0ms,stitch=1.7ms,elev=1.2ms,hit/miss=4/0) climate=1.5ms cache=13.1/8192.0MiB unaccounted=0.9ms decoder_keys(new=0,repeat=0,pad=0,ram=4,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=0,ram=0,disk=0,evict=0,spill=0.0MiB)",
+        "worldgen: tile #4 req=(187646,187646,187906,187906) 260x260 scale=1 src=plain wall=6.4ms bytes=1216800 coarse=0.0ms(win=0,hit/miss=4/0) latent=0.0ms(win=0,base=0.0ms,noise=0.0ms,cond=0.0ms,hit/miss=16/0) decode=3.5ms(win=0,model=0.0ms,noise=0.0ms,stitch=2.0ms,elev=1.5ms,hit/miss=4/0) climate=1.6ms cache=13.1/8192.0MiB unaccounted=1.2ms decoder_keys(new=0,repeat=0,pad=0,ram=4,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=0,ram=0,disk=0,evict=0,spill=0.0MiB)"
+      ],
+      "sha256": [
+        "77dda9016252fbb5599287052f7b2a05cd606caeee88fb6497386e58c86bc6e4",
+        "3be5614c680e84a1d6d2cff4cb93be96ac3b566a0bb3e6109c42101ce96d7a1a",
+        "fb15c0ac7945114e5a686151727240df6ce2673365e48f4eff5da573a37d5379",
+        "77dda9016252fbb5599287052f7b2a05cd606caeee88fb6497386e58c86bc6e4"
+      ]
+    },
+    {
+      "kernel": "matmul",
+      "wall_ms": 40530.3,
+      "coarse_ms": 20728.9,
+      "base_ms": 18636.7,
+      "decoder_ms": 1061.8,
+      "logs": [
+        "worldgen: tile #1 req=(187646,187646,187906,187906) 260x260 scale=1 src=plain wall=37575.0ms bytes=1216800 coarse=20728.8ms(win=4,hit/miss=8/4) latent=16101.0ms(win=74,base=16068.7ms,noise=30.3ms,cond=0.0ms,hit/miss=16/74) decode=734.8ms(win=4,model=709.7ms,noise=19.5ms,stitch=2.1ms,elev=2.0ms,hit/miss=0/4) climate=1.3ms cache=10.2/8192.0MiB unaccounted=9.1ms decoder_keys(new=4,repeat=0,pad=0,ram=0,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=4,ram=5,disk=0,evict=0,spill=0.0MiB)",
+        "worldgen: tile #2 req=(187646,187902,187906,188162) 260x260 scale=1 src=plain wall=2944.6ms bytes=1216800 coarse=0.1ms(win=0,hit/miss=12/0) latent=2573.4ms(win=12,base=2568.0ms,noise=5.0ms,cond=0.0ms,hit/miss=40/12) decode=366.9ms(win=2,model=352.1ms,noise=8.8ms,stitch=3.6ms,elev=1.7ms,hit/miss=4/2) climate=1.4ms cache=13.1/8192.0MiB unaccounted=2.9ms decoder_keys(new=2,repeat=0,pad=0,ram=4,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=2,ram=4,disk=0,evict=0,spill=0.0MiB)",
+        "worldgen: tile #3 req=(187646,188158,187906,188418) 260x260 scale=1 src=plain wall=5.0ms bytes=1216800 coarse=0.0ms(win=0,hit/miss=4/0) latent=0.0ms(win=0,base=0.0ms,noise=0.0ms,cond=0.0ms,hit/miss=16/0) decode=2.9ms(win=0,model=0.0ms,noise=0.0ms,stitch=1.7ms,elev=1.1ms,hit/miss=4/0) climate=1.3ms cache=13.1/8192.0MiB unaccounted=0.8ms decoder_keys(new=0,repeat=0,pad=0,ram=4,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=0,ram=0,disk=0,evict=0,spill=0.0MiB)",
+        "worldgen: tile #4 req=(187646,187646,187906,187906) 260x260 scale=1 src=plain wall=5.7ms bytes=1216800 coarse=0.0ms(win=0,hit/miss=4/0) latent=0.0ms(win=0,base=0.0ms,noise=0.0ms,cond=0.0ms,hit/miss=16/0) decode=3.7ms(win=0,model=0.0ms,noise=0.0ms,stitch=2.0ms,elev=1.7ms,hit/miss=4/0) climate=1.2ms cache=13.1/8192.0MiB unaccounted=0.8ms decoder_keys(new=0,repeat=0,pad=0,ram=4,disk=0,evict=0) window_spill=0.0MiB noise_tiles(new=0,ram=0,disk=0,evict=0,spill=0.0MiB)"
+      ],
+      "sha256": [
+        "77dda9016252fbb5599287052f7b2a05cd606caeee88fb6497386e58c86bc6e4",
+        "3be5614c680e84a1d6d2cff4cb93be96ac3b566a0bb3e6109c42101ce96d7a1a",
+        "fb15c0ac7945114e5a686151727240df6ce2673365e48f4eff5da573a37d5379",
+        "77dda9016252fbb5599287052f7b2a05cd606caeee88fb6497386e58c86bc6e4"
+      ]
+    }
+  ],
+  "end_utc": "2026-12-27T16:36:26.807301+00:00"
+}
